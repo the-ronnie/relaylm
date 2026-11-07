@@ -7,6 +7,8 @@ gRPC, tiny model on CPU. One test per guarantee:
   sends is accepted, and its heartbeats are rejected;
 - a pause shorter than the lease changes nothing;
 - a stage that restarts before its lease runs out is noticed and re-configured;
+- a first stage the coordinator can't reach is replaced without waiting for its lease;
+- a spare that freezes while it is being configured is given up on once its lease runs out;
 - with no spare, the coordinator waits until one registers;
 - a batch lost without any failure is recovered by the step timeout.
 """
@@ -45,8 +47,8 @@ def wait_for(predicate, timeout=10.0):
 
 class LocalCluster:
     def __init__(self, tiny_ckpt, microbatches=0, step_timeout=30.0, replay="exact",
-                 skip=()):
-        self.config = make_config(tiny_ckpt, heartbeat=0.1, lease=0.6, margin=0.2,
+                 skip=(), lease=0.6, margin=0.2):
+        self.config = make_config(tiny_ckpt, heartbeat=0.1, lease=lease, margin=margin,
                                   microbatches=microbatches, step_timeout=step_timeout,
                                   replay=replay, max_new_tokens=MAX_NEW)
         self.coordinator = Coordinator(self.config)
@@ -152,10 +154,12 @@ def test_stage_crash_mid_generation_output_matches_reference(make_cluster, refer
     assert list(status.pipeline) == [("standby" if s == victim else s)
                                      for s in ("stage0", "stage1", "stage2")]
     rec = status.recoveries[-1]
-    assert f"{victim} lease expired" in rec.reason
     assert list(rec.replaced) == [f"{victim}->standby"]
     assert rec.replayed_requests == 1 and rec.replayed_tokens >= 3
     assert rec.caught_up and rec.replay_mismatches == 0
+    if victim == "stage0" and rec.reason.startswith("first stage did not accept"):
+        return   # the coordinator's own send failed: see the test below
+    assert f"{victim} lease expired" in rec.reason
     assert rec.detect_s >= c.config.timing.lease_s + c.config.timing.safety_margin_s
 
 
@@ -239,6 +243,58 @@ def test_stage_restarted_before_lease_runs_out_is_reconfigured(make_cluster, ref
     rec = status.recoveries[-1]
     assert rec.reason.startswith("stage1 restarted") and list(rec.replaced) == []
     assert list(status.pipeline) == ["stage0", "stage1", "stage2"]
+
+
+def test_unreachable_first_stage_is_replaced_without_waiting_for_its_lease(make_cluster,
+                                                                          reference):
+    c = make_cluster(lease=5.0, margin=0.5)
+    first = PROMPTS[3]
+    assert generate(c.stub, prompt_token_ids=first, max_new_tokens=MAX_NEW,
+                    timeout=60).token_ids == reference[tuple(first)]
+    c.crash("stage0")                                     # idle pipeline: next send fails
+    start = time.monotonic()
+    prompt = PROMPTS[0]
+    g = generate(c.stub, prompt_token_ids=prompt, max_new_tokens=MAX_NEW, timeout=60)
+    assert g.token_ids == reference[tuple(prompt)]
+    assert time.monotonic() - start < 5.0                 # well inside stage0's lease
+    status = c.status()
+    rec = status.recoveries[-1]
+    assert rec.reason.startswith("first stage did not accept")
+    assert list(rec.replaced) == ["stage0->standby"]
+    assert list(status.pipeline) == ["standby", "stage1", "stage2"]
+    # stage0 was replaced, not declared failed: its lease simply hasn't run out yet.
+    assert {w.worker_id: w.state for w in status.workers}["stage0"] == "alive"
+
+
+def test_spare_that_freezes_while_being_configured_is_abandoned(make_cluster, reference):
+    c = make_cluster()
+    standby = c.workers["standby"]
+    configure = standby.runtime.reconfigure
+
+    def freeze_then_configure(req):                       # stops just as it is asked
+        standby.freeze()
+        return configure(req)
+
+    standby.runtime.reconfigure = freeze_then_configure
+    prompt = PROMPTS[2]
+    future = cf.ThreadPoolExecutor(1).submit(
+        generate, c.stub, prompt_token_ids=prompt, max_new_tokens=MAX_NEW, timeout=120,
+        on_token=at_token(3, lambda: c.crash("stage1")))
+
+    def failed():
+        return {w.worker_id for w in c.status().workers if w.state == "failed"}
+
+    # Without abandoning, the call to the frozen standby would hold the coordinator for
+    # the whole Reconfigure timeout (120 s) and nothing else would be noticed meanwhile.
+    assert wait_for(lambda: {"stage1", "standby"} <= failed(), timeout=10)
+    c.start_worker("stage1")                              # a spare at last
+    g = future.result(timeout=30)
+    assert g.token_ids == reference[tuple(prompt)]
+    status = c.status()
+    rec = status.recoveries[-1]
+    assert "stage1 lease expired" in rec.reason and "standby lease expired" in rec.reason
+    assert list(rec.replaced) == [] and list(status.pipeline) == ["stage0", "stage1", "stage2"]
+    assert rec.wait_s > 0 and len(status.recoveries) == 1
 
 
 def test_without_a_spare_the_coordinator_waits_for_one(make_cluster, reference):

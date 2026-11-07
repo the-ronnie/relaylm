@@ -53,9 +53,16 @@ def wait_for(predicate, timeout_s: float, interval: float = 0.2) -> bool:
     return False
 
 
-def spares(address: str) -> list[str]:
+def settled(address: str, workers: int, dead: set) -> bool:
+    """Every worker is up as a live incarnation, so the next fault has a spare. A killed
+    worker whose lease hasn't run out yet still shows as alive: `dead` names those."""
     s = query_status(address)
-    return [w.worker_id for w in s.workers if w.state == "alive" and w.worker_id not in s.pipeline]
+    return len(s.workers) == workers and all(
+        w.state == "alive" and (w.worker_id, w.incarnation) not in dead for w in s.workers)
+
+
+def incarnation(status, worker_id: str) -> int:
+    return next(w.incarnation for w in status.workers if w.worker_id == worker_id)
 
 
 def recovery_dict(r) -> dict:
@@ -120,13 +127,20 @@ class Gate:
         self.plan = plan
         self.stub = stub_for(cluster.address)
         self.timing = cluster.config.timing
+        self.dead: set[tuple[str, int]] = set()
 
     def status(self):
         return query_status(self.cluster.address)
 
+    def doomed(self, status, victim: str) -> None:
+        """The victim's current incarnation is about to be killed (or fenced)."""
+        self.dead.add((victim, incarnation(status, victim)))
+
     def wait_for_spare(self, timeout_s=300) -> None:
-        if not wait_for(lambda: spares(self.cluster.address), timeout_s, 0.5):
-            raise SystemExit(f"no spare came back within {timeout_s}s; see {self.cluster.log_dir}")
+        n = len(self.cluster.config.workers)
+        if not wait_for(lambda: settled(self.cluster.address, n, self.dead), timeout_s, 0.25):
+            raise SystemExit(f"workers did not all come back within {timeout_s}s; "
+                             f"see {self.cluster.log_dir}")
 
     def new_recovery(self, before: int):
         status = self.status()
@@ -145,6 +159,7 @@ class Gate:
             self.wait_for_spare()
             status = self.status()
             victim = self.plan.victim(list(status.pipeline))
+            self.doomed(status, victim)
             at = self.plan.after_tokens(1, len(self.golden[row["id"]]) - 2)
             before = len(status.recoveries)
             killed = []
@@ -173,6 +188,7 @@ class Gate:
         self.wait_for_spare()
         status = self.status()
         victim = self.plan.victim(list(status.pipeline))
+        self.doomed(status, victim)
         at_total = self.plan.after_tokens(len(self.rows), len(self.rows) * 4)
         before = len(status.recoveries)
         lock, count, killed = threading.Lock(), [0], []
@@ -224,6 +240,7 @@ class Gate:
         self.wait_for_spare()
         status = self.status()
         victim = self.plan.victim(list(status.pipeline))
+        self.doomed(status, victim)
         at_total = self.plan.after_tokens(len(self.rows), len(self.rows) * 4)
         before_epoch, before = status.epoch, len(status.recoveries)
         restarts_before = len(self.cluster.restarts)

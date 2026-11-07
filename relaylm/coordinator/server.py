@@ -18,9 +18,15 @@ within step_timeout_s (also a refused send). It then:
   4. resumes the scheduler under the new epoch: every running request replays from the
      prompt, and tokens the client already has are dropped instead of sent again.
 
+If a stage of the pipeline can't take the new epoch (for example its process is gone and
+the connection is refused), the next attempt gives its layers to a spare at once instead
+of waiting for its lease to run out. That is safe even if the stage is in fact alive: it
+never gets the new epoch, so everything it still sends is refused.
+
 Epochs keep the system safe; leases only detect failures. A worker declared failed is
 never reconfigured again, and its heartbeats are rejected, so it exits and can rejoin as
-a new incarnation.
+a new incarnation. Leases are checked even while a Reconfigure is outstanding, so a
+worker that dies or freezes during a recovery is noticed on time.
 """
 
 from __future__ import annotations
@@ -83,8 +89,13 @@ class Breakage:
     reasons: list[str]
     declared_at: float
     detect_s: float
+    before: list[Placement]        # the pipeline that broke
     changed: bool = False          # more went wrong while a recovery attempt was running
     waiting_logged: bool = False
+    # Stages of `before` that could not take a new epoch -> their incarnation. They are
+    # replaced if a spare is available, even though their lease hasn't run out.
+    suspects: dict[str, int] = field(default_factory=dict)
+    install_s: float = 0.0         # time spent in Reconfigure rounds that succeeded
 
 
 @dataclass
@@ -126,6 +137,8 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
         if outcome in (HeartbeatOutcome.JOINED, HeartbeatOutcome.RESTARTED):
             log.info("worker %s %s: role=%s address=%s gpu=%s", request.worker_id,
                      outcome.value, request.role, request.address, request.gpu_name)
+        if outcome is HeartbeatOutcome.RESTARTED:
+            c.forget_channel(request.worker_id)
         if outcome is HeartbeatOutcome.RESTARTED and c.serving(request.worker_id):
             # The incarnation we configured is gone, and its KV cache with it.
             c.declare_broken(f"{request.worker_id} restarted")
@@ -143,6 +156,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                     gpu_name=x.gpu_name, state=x.state.value, heartbeats=x.heartbeats,
                     lease_remaining_ms=int((x.lease_expiry - now) * 1000),
                     last_heartbeat_age_ms=int((now - x.last_heartbeat) * 1000),
+                    incarnation=x.incarnation,
                 )
                 for x in sorted(members, key=lambda x: x.worker_id)
             ],
@@ -226,6 +240,7 @@ class Coordinator:
 
         # The promoted spare keeps the failed stage's layer range: no re-balancing.
         self.pipeline: list[Placement] = [Placement(w.id, w.layers) for w in config.stages]
+        self._installing: list[Placement] = []   # the pipeline a Reconfigure round targets
         self.recoveries: list[RecoveryRecord] = []
         self.stats = {"heartbeats_rejected": 0, "reconfigure_attempts": 0}
         self._lock = threading.Lock()
@@ -235,8 +250,8 @@ class Coordinator:
         self._excluded: dict[str, int] = {}   # spare -> incarnation that failed Reconfigure
         self._wake = threading.Event()
 
-        self._stubs: dict[str, pb_grpc.StageStub] = {}
-        self._channels: list[grpc.Channel] = []
+        self._stubs: dict[str, tuple[grpc.Channel, pb_grpc.StageStub]] = {}
+        self._stubs_lock = threading.Lock()
         self._releases: queue.Queue = queue.Queue()
         self._port = config.coordinator.port if port is None else port
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=64),
@@ -270,7 +285,9 @@ class Coordinator:
         self._wake.set()
         self.scheduler.stop()
         self._server.stop(grace).wait()
-        for ch in self._channels:
+        with self._stubs_lock:
+            stubs, self._stubs = list(self._stubs.values()), {}
+        for ch, _ in stubs:
             ch.close()
 
     def wait(self) -> None:
@@ -279,7 +296,9 @@ class Coordinator:
     # -------------------------------------------------------------- failure handling
 
     def serving(self, worker_id: str) -> bool:
-        return any(p.worker_id == worker_id for p in self.pipeline)
+        """In the pipeline, or in the one being installed (losing a spare mid-recovery
+        matters too)."""
+        return any(p.worker_id == worker_id for p in (*self.pipeline, *self._installing))
 
     def note_epoch_seen(self, epoch: int) -> None:
         with self._lock:
@@ -291,7 +310,8 @@ class Coordinator:
             if not self.ready.is_set():
                 return            # the first configuration is still being set up
             if self._broken is None:
-                self._broken = Breakage([reason], self.membership.now(), detect_s)
+                self._broken = Breakage([reason], self.membership.now(), detect_s,
+                                        before=list(self.pipeline))
                 first = True
             else:
                 self._broken.reasons.append(reason)
@@ -312,12 +332,8 @@ class Coordinator:
             self._wake.clear()
             if self._stop.is_set():
                 return
+            self._check_leases()
             now = self.membership.now()
-            for m in self.membership.check_leases():
-                age = now - m.last_heartbeat
-                log.warning("worker %s declared failed: no heartbeat for %.2fs", m.worker_id, age)
-                if self.serving(m.worker_id):
-                    self.declare_broken(f"{m.worker_id} lease expired", detect_s=age)
             if not self.ready.is_set():
                 if now >= self._retry_at:
                     self._configure_initial()
@@ -327,6 +343,14 @@ class Coordinator:
                 self.declare_broken(f"no result for a micro-batch after {age:.1f}s")
             if self._broken is not None and now >= self._retry_at:
                 self._recover()
+
+    def _check_leases(self) -> None:
+        now = self.membership.now()
+        for m in self.membership.check_leases():
+            age = now - m.last_heartbeat
+            log.warning("worker %s declared failed: no heartbeat for %.2fs", m.worker_id, age)
+            if self.serving(m.worker_id):
+                self.declare_broken(f"{m.worker_id} lease expired", detect_s=age)
 
     def _next_epoch(self) -> int:
         with self._lock:
@@ -349,6 +373,8 @@ class Coordinator:
             return
         epoch = self._next_epoch()
         ok, _ = self._install(self.pipeline, epoch)
+        with self._lock:
+            self._installing = []
         if not ok:
             self._backoff()
             return
@@ -372,14 +398,21 @@ class Coordinator:
     def _recover(self) -> None:
         breakage = self._broken
         alive = self._alive()
+
+        def usable(wid: str) -> bool:
+            return wid in alive and breakage.suspects.get(wid) != alive[wid].incarnation
+
         used = {p.worker_id for p in self.pipeline if p.worker_id in alive}
-        new, replaced = [], []
+        new = []
         for p in self.pipeline:
-            if p.worker_id in alive:
+            if usable(p.worker_id):
                 new.append(p)
                 continue
             spare = self._pick_spare(p.layers, alive, used)
             if spare is None:
+                if p.worker_id in alive:
+                    new.append(p)      # a suspect, but nobody can replace it: try it again
+                    continue
                 if not breakage.waiting_logged:
                     log.warning("no spare to take layers %s from %s; waiting for a worker to "
                                 "register", list(p.layers), p.worker_id)
@@ -387,7 +420,6 @@ class Coordinator:
                 return
             used.add(spare)
             new.append(Placement(spare, p.layers))
-            replaced.append(f"{p.worker_id}->{spare}")
 
         epoch = self._next_epoch()
         with self._lock:
@@ -395,15 +427,30 @@ class Coordinator:
         started = self.membership.now()
         ok, bad = self._install(new, epoch)
         if not ok:
+            learned = False
+            incumbents = {p.worker_id for p in self.pipeline}
             for wid in bad:
-                if wid in alive and not self.serving(wid):
-                    self._excluded[wid] = alive[wid].incarnation   # a spare that failed
-            self._backoff()
+                if wid not in alive:
+                    continue
+                inc = alive[wid].incarnation
+                failed = breakage.suspects if wid in incumbents else self._excluded
+                if failed.get(wid) != inc:
+                    failed[wid] = inc
+                    learned = True
+            with self._lock:
+                self._installing = []
+                if learned or breakage.changed:
+                    self._retry_at = 0.0   # the next attempt uses other workers: go at once
+                    self._wake.set()
+                else:
+                    self._backoff()
             return
 
         now = self.membership.now()
+        breakage.install_s += now - started
         with self._lock:
             self.pipeline = new
+            self._installing = []
             self.membership.epoch = epoch
             if breakage.changed:
                 # Something else broke during the attempt: install yet another epoch
@@ -412,8 +459,11 @@ class Coordinator:
                 return
             self._broken = None
         replay = self.scheduler.resume(epoch)
+        replaced = [f"{b.worker_id}->{n.worker_id}" for b, n in zip(breakage.before, new)
+                    if b.worker_id != n.worker_id]
         record = RecoveryRecord(epoch, "; ".join(breakage.reasons), replaced, breakage.detect_s,
-                                started - breakage.declared_at, now - started, replay)
+                                wait_s=max(0.0, now - breakage.declared_at - breakage.install_s),
+                                reconfigure_s=breakage.install_s, replay=replay)
         self.recoveries.append(record)
         log.warning("recovered at epoch %d (%s): waited %.3fs, reconfigured in %.3fs: %s; "
                     "replaying %d requests, %d tokens", epoch, record.reason, record.wait_s,
@@ -425,41 +475,83 @@ class Coordinator:
     # -------------------------------------------------------------- stages
 
     def _stub(self, worker_id: str) -> pb_grpc.StageStub:
-        if worker_id not in self._stubs:
-            ch = channel(self.config.worker(worker_id).address)
-            self._channels.append(ch)
-            self._stubs[worker_id] = pb_grpc.StageStub(ch)
-        return self._stubs[worker_id]
+        with self._stubs_lock:
+            if worker_id not in self._stubs:
+                ch = channel(self.config.worker(worker_id).address)
+                self._stubs[worker_id] = (ch, pb_grpc.StageStub(ch))
+            return self._stubs[worker_id][1]
+
+    def forget_channel(self, worker_id: str) -> None:
+        """A new incarnation is listening: connect afresh. The old channel may still be
+        backing off after the old process died, and would fail the first calls."""
+        with self._stubs_lock:
+            old = self._stubs.pop(worker_id, None)
+        if old is not None:
+            old[0].close()
 
     def _install(self, pipeline: list[Placement], epoch: int) -> tuple[bool, list[str]]:
         """Reconfigure every stage of `pipeline` to `epoch`, in parallel. Returns
-        (all accepted, workers that didn't)."""
+        (all accepted, workers that didn't).
+
+        A spare may take a while to load its layers, so leases keep being checked while
+        the calls are outstanding, and a call to a worker declared failed meanwhile is
+        abandoned instead of waiting for its timeout.
+
+        `pipeline` counts as serving from now on (a spare that dies or restarts marks the
+        recovery as changed); the caller clears that, together with switching over.
+        """
         self.stats["reconfigure_attempts"] += 1
         timeout = self.config.timing.reconfigure_timeout_s
-        reqs = []
-        for i, p in enumerate(pipeline):
-            last = i == len(pipeline) - 1
-            reqs.append(pb.ReconfigureRequest(
-                epoch=epoch, worker_id=p.worker_id, role="stage",
-                layer_start=p.layers[0], layer_end=p.layers[1],
-                next_hop="" if last else self.config.worker(pipeline[i + 1].worker_id).address,
-                is_first=i == 0, is_last=last, coordinator=self.config.coordinator.address,
-            ))
+        calls = {}
+        progress = threading.Event()
+        with self._lock:
+            self._installing = list(pipeline)
+        try:
+            for i, p in enumerate(pipeline):
+                last = i == len(pipeline) - 1
+                req = pb.ReconfigureRequest(
+                    epoch=epoch, worker_id=p.worker_id, role="stage",
+                    layer_start=p.layers[0], layer_end=p.layers[1],
+                    next_hop="" if last else self.config.worker(pipeline[i + 1].worker_id).address,
+                    is_first=i == 0, is_last=last, coordinator=self.config.coordinator.address,
+                )
+                call = self._stub(p.worker_id).Reconfigure.future(req, timeout=timeout)
+                call.add_done_callback(lambda _: progress.set())
+                calls[p.worker_id] = call
+            while not all(c.done() for c in calls.values()):
+                progress.wait(0.05)
+                progress.clear()
+                if self._stop.is_set():
+                    for c in calls.values():
+                        c.cancel()
+                    break
+                self._check_leases()
+                alive = self._alive()
+                for wid, c in calls.items():
+                    if not c.done() and wid not in alive:
+                        log.warning("abandoning epoch %d on %s: declared failed", epoch, wid)
+                        c.cancel()
+        except BaseException:
+            for c in calls.values():
+                c.cancel()
+            with self._lock:
+                self._installing = []
+            raise
 
-        def one(req: pb.ReconfigureRequest) -> bool:
+        bad = []
+        for wid, c in calls.items():
             try:
-                ack = self._stub(req.worker_id).Reconfigure(req, timeout=timeout)
+                ack = c.result()
+            except grpc.FutureCancelledError:
+                bad.append(wid)
+                continue
             except grpc.RpcError as e:
-                log.warning("could not configure %s for epoch %d: %s", req.worker_id, epoch,
-                            e.code().name)
-                return False
+                log.warning("could not configure %s for epoch %d: %s", wid, epoch, e.code().name)
+                bad.append(wid)
+                continue
             if not ack.accepted:
-                log.warning("%s refused epoch %d: %s", req.worker_id, epoch, ack.reason)
-            return ack.accepted
-
-        with futures.ThreadPoolExecutor(len(reqs)) as pool:
-            results = list(pool.map(one, reqs))
-        bad = [r.worker_id for r, ok in zip(reqs, results) if not ok]
+                log.warning("%s refused epoch %d: %s", wid, epoch, ack.reason)
+                bad.append(wid)
         return not bad, bad
 
     def _send_to_first_stage(self, batch: pb.ForwardBatch) -> bool:

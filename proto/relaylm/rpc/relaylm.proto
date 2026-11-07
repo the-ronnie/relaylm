@@ -163,6 +163,7 @@ message WorkerStatus {
   uint64 heartbeats = 6;
   int64 lease_remaining_ms = 7;      // negative once the lease has run out
   uint64 last_heartbeat_age_ms = 8;
+  uint64 incarnation = 9;
 }
 
 // One reconfiguration after a failure (or a lost batch), for tests and experiments.

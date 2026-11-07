@@ -200,7 +200,7 @@ class StatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class WorkerStatus(_message.Message):
-    __slots__ = ("worker_id", "role", "address", "gpu_name", "state", "heartbeats", "lease_remaining_ms", "last_heartbeat_age_ms")
+    __slots__ = ("worker_id", "role", "address", "gpu_name", "state", "heartbeats", "lease_remaining_ms", "last_heartbeat_age_ms", "incarnation")
     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
     ADDRESS_FIELD_NUMBER: _ClassVar[int]
@@ -209,6 +209,7 @@ class WorkerStatus(_message.Message):
     HEARTBEATS_FIELD_NUMBER: _ClassVar[int]
     LEASE_REMAINING_MS_FIELD_NUMBER: _ClassVar[int]
     LAST_HEARTBEAT_AGE_MS_FIELD_NUMBER: _ClassVar[int]
+    INCARNATION_FIELD_NUMBER: _ClassVar[int]
     worker_id: str
     role: str
     address: str
@@ -217,7 +218,8 @@ class WorkerStatus(_message.Message):
     heartbeats: int
     lease_remaining_ms: int
     last_heartbeat_age_ms: int
-    def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., state: _Optional[str] = ..., heartbeats: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., last_heartbeat_age_ms: _Optional[int] = ...) -> None: ...
+    incarnation: int
+    def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., state: _Optional[str] = ..., heartbeats: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., last_heartbeat_age_ms: _Optional[int] = ..., incarnation: _Optional[int] = ...) -> None: ...
 
 class RecoveryEvent(_message.Message):
     __slots__ = ("epoch", "reason", "replaced", "detect_s", "reconfigure_s", "wait_s", "catch_up_s", "caught_up", "replayed_requests", "replayed_tokens", "replay_mismatches")

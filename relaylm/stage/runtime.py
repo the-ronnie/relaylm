@@ -53,10 +53,12 @@ class StageRuntime:
         self._route: Route | None = None
         self._announced = 0          # highest epoch a Reconfigure has asked for
         self._fenced = False
+        self._stopping = False
         self._lock = threading.Lock()
         self._work: queue.Queue = queue.Queue()
         self._out: queue.Queue = queue.Queue()
-        self._channels: dict[str, grpc.Channel] = {}
+        self._channels: dict[str, grpc.Channel] = {}   # used by the send thread only
+        self._channels_epoch = 0
         # Cleared to freeze the worker as if it were SIGSTOPped (in-process fault tests).
         self.running = threading.Event()
         self.running.set()
@@ -77,7 +79,9 @@ class StageRuntime:
 
     def stop(self) -> None:
         self.running.set()
-        self._work.put(("stop", None))
+        with self._lock:             # no reconfigure can be queued behind "stop"
+            self._stopping = True
+            self._work.put(("stop", None))
         self._out.put(None)
         for t in self._threads:
             t.join(timeout=5)
@@ -101,14 +105,16 @@ class StageRuntime:
             return self._ack(False, f"this is {self.worker_id}, not {req.worker_id}")
         if req.role and req.role != "stage":
             return self._ack(False, f"role {req.role!r} is not supported yet")
+        done: Future = Future()
         with self._lock:
             if self._fenced:
                 return self._ack(False, "fenced: declared failed by the coordinator")
+            if self._stopping:
+                return self._ack(False, "shutting down")
             if req.epoch <= max(self.epoch, self._announced):
                 return self._ack(False, f"stale epoch {req.epoch}")
             self._announced = req.epoch
-        done: Future = Future()
-        self._work.put(("reconfigure", (req, done)))
+            self._work.put(("reconfigure", (req, done)))
         return done.result()
 
     def forward(self, batch: pb.ForwardBatch) -> pb.Ack:
@@ -200,7 +206,14 @@ class StageRuntime:
             self.stats["compute_s"] += time.perf_counter() - start
             self._out.put((route, item, out))
 
-    def _stub(self, address: str, kind):
+    def _stub(self, address: str, kind, epoch: int):
+        if epoch > self._channels_epoch:
+            # New epoch, new connections: a channel to a neighbour that died may still be
+            # backing off, and would fail the first sends to its replacement or restart.
+            for ch in self._channels.values():
+                ch.close()
+            self._channels.clear()
+            self._channels_epoch = epoch
         if address not in self._channels:
             self._channels[address] = channel(address)
         return kind(self._channels[address])
@@ -237,11 +250,12 @@ class StageRuntime:
                     msg = pb.TokenResult(epoch=batch.epoch, batch_id=batch.batch_id, tokens=[
                         pb.TokenOut(request_id=s.request_id, step=s.step, token_id=t)
                         for s, t in zip(batch.slots, tokens)])
-                    method = self._stub(route.coordinator, pb_grpc.CoordinatorStub).ReportTokens
+                    method = self._stub(route.coordinator, pb_grpc.CoordinatorStub,
+                                        batch.epoch).ReportTokens
                 else:
                     msg = pb.ForwardBatch(epoch=batch.epoch, batch_id=batch.batch_id,
                                           slots=batch.slots, hidden=tensor_codec.encode(out))
-                    method = self._stub(route.next_hop, pb_grpc.StageStub).Forward
+                    method = self._stub(route.next_hop, pb_grpc.StageStub, batch.epoch).Forward
                 ack = self._call(method, msg, batch.epoch)
                 if ack is not None and not ack.accepted:
                     log.warning("batch %d (epoch %d) refused downstream: %s", batch.batch_id,
