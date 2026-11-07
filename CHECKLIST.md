@@ -4,13 +4,18 @@ Tick items as you finish them (`- [x]`). Owners: **R** = Rohan (model side), **A
 
 ## Phase 0: setup (Nov 8–9)
 
-- [ ] Both: freeze the `.proto` file with every message, each carrying epoch, request ID and step
-- [ ] R: conda env on Ada with PyTorch 2.4.1 + CUDA 11.8; confirm it runs on both 1080 Ti and 2080 Ti with deterministic mode and `CUBLAS_WORKSPACE_CONFIG=:4096:8`
-- [ ] R: single-process reference with HF Transformers; save golden outputs for 20 fixed prompts
-- [ ] A: repo layout, pytest, one-command local launcher, SLURM script for one 4-GPU node
+- [x] Both: freeze the `.proto` file with every message, each carrying epoch, request ID and step — drafted in `proto/relaylm/rpc/relaylm.proto`; Aman to review before Phase 1
+- [x] R: conda env on Ada with PyTorch 2.4.1 + CUDA 11.8; confirm it runs on both 1080 Ti and 2080 Ti with deterministic mode and `CUBLAS_WORKSPACE_CONFIG=:4096:8` — env check passed on gnode017 (1080 Ti) and gnode056 (2080 Ti), reports in `results/env/`
+- [x] R: single-process reference with HF Transformers; save golden outputs for 20 fixed prompts — `golden/Qwen--Qwen2.5-0.5B/`, identical on both GPU types (20/20 prompts)
+- [x] A: repo layout, pytest, one-command local launcher, SLURM script for one 4-GPU node
 - [ ] A: request the two-node allocation for Nov 22–26
 
-**Gate:** golden outputs saved; empty services start and exchange Heartbeat.
+**Gate: passed Nov 7.** Golden outputs saved; coordinator, 3 stages and standby exchange heartbeats locally and on Ada (gnode058, 4× RTX 2080 Ti).
+
+Findings:
+- Raw fp32 results differ between GPU types (fingerprints in `results/env/`), but greedy tokens matched on all 20 prompts × up to 64 tokens. Keep reporting match rate for longer and batched runs.
+- Ada compute nodes don't mount `/share1` and can't reach the login node; jobs cache model weights on node-local `/scratch` (see README).
+- Home on Ada has about 5.7 GB free after the env (4.6 GB).
 
 ## Phase 1: pipeline baseline (Nov 10–13)
 
@@ -19,7 +24,7 @@ Tick items as you finish them (`- [x]`). Owners: **R** = Rohan (model side), **A
 - [ ] R: last stage samples greedily and sends TokenResult
 - [ ] A: coordinator with Submit/TokenStream, request table and step scheduler
 - [ ] A: continuous batching with S micro-batches in flight; Release frees KV slots
-- [ ] A: correctness checker (diff against golden, first step where output diverges)
+- [x] A: correctness checker (diff against golden, first step where output diverges) — done early in Phase 0: `relaylm/correctness.py`, `scripts/compare_golden.py`
 
 **Gate:** 3-stage pipeline on one node matches golden at batch size 1; throughput rises with micro-batches. The node's fourth GPU is kept for the standby.
 

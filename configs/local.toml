@@ -3,7 +3,7 @@
 
 [model]
 name = "Qwen/Qwen2.5-0.5B"
-revision = "main"
+revision = "060db6499f32faf8b98477b0a26969ef7d8b9987"  # snapshot the golden outputs were made from
 dtype = "float32"
 
 [timing]

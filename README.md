@@ -11,7 +11,7 @@ RelayLM splits one decoder-only model across 3–4 GPU workers and keeps serving
 
 ## Status
 
-Phase 0 (setup) in progress: wire protocol, tensor encoding, membership with leases, worker heartbeats, launcher, reference and golden-output scripts. The model itself is not split yet (Phase 1).
+Phase 0 (setup) done on Nov 7, except booking the two-node allocation: wire protocol, tensor encoding, membership with leases, worker heartbeats, launcher, golden outputs for Qwen2.5-0.5B on both GPU types. The model itself is not split yet (Phase 1).
 
 ## Setup
 
