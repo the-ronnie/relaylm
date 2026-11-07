@@ -5,7 +5,7 @@ Tick items as you finish them (`- [x]`). Owners: **R** = Rohan (model side), **A
 ## Phase 0: setup (Nov 8–9)
 
 - [ ] Both: freeze the `.proto` file with every message, each carrying epoch, request ID and step
-- [ ] R: conda env on Ada with PyTorch 2.4.1 + CUDA 11.8; confirm it runs on both 1080 Ti and 2080 Ti
+- [ ] R: conda env on Ada with PyTorch 2.4.1 + CUDA 11.8; confirm it runs on both 1080 Ti and 2080 Ti with deterministic mode and `CUBLAS_WORKSPACE_CONFIG=:4096:8`
 - [ ] R: single-process reference with HF Transformers; save golden outputs for 20 fixed prompts
 - [ ] A: repo layout, pytest, one-command local launcher, SLURM script for one 4-GPU node
 - [ ] A: request the two-node allocation for Nov 22–26
@@ -21,7 +21,7 @@ Tick items as you finish them (`- [x]`). Owners: **R** = Rohan (model side), **A
 - [ ] A: continuous batching with S micro-batches in flight; Release frees KV slots
 - [ ] A: correctness checker (diff against golden, first step where output diverges)
 
-**Gate:** 4-stage pipeline on one node matches golden at batch size 1; throughput rises with micro-batches.
+**Gate:** 3-stage pipeline on one node matches golden at batch size 1; throughput rises with micro-batches. The node's fourth GPU is kept for the standby.
 
 ## Phase 2: fault-tolerance core (Nov 14–17)
 
@@ -41,7 +41,7 @@ Tick items as you finish them (`- [x]`). Owners: **R** = Rohan (model side), **A
 - [ ] A: delay/drop proxy and coordinator step retries
 - [ ] R: move to Qwen2.5-1.5B and re-check golden outputs
 
-**Gate: feature freeze Nov 21.** All three strategies run on one node under the fault scripts.
+**Gate: feature freeze Nov 21.** All three strategies run on one node (3 stages plus standby) under the fault scripts.
 
 ## Phase 4: experiments (Nov 22–26)
 

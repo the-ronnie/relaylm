@@ -30,10 +30,10 @@ Each row is a statement in the scope report, why it is wrong or incomplete, and 
 | # | Report says | Problem | Correction |
 | --- | --- | --- | --- |
 | 1 | Every completed request matches single-process greedy output | Continuous batching changes which kernels and padding a request sees, and 1080 Ti vs 2080 Ti give different fp32 rounding. When the top two token scores are nearly tied, that rounding can flip the chosen token | Two-tier claim. (a) Exact match with batch size 1 on one GPU type, with and without failures. (b) Under batching or mixed GPUs, report token-match rate and the step where output first diverges from the reference |
-| 2 | fp32 with TF32 disabled | Neither Pascal (1080 Ti) nor Turing (2080 Ti) has TF32, so the setting does nothing | Drop the TF32 line. Keep fp32, `torch.use_deterministic_algorithms(True)` and fixed seeds |
+| 2 | fp32 with TF32 disabled | Neither Pascal (1080 Ti) nor Turing (2080 Ti) has TF32, so the setting does nothing | Drop the TF32 line. Keep fp32, `torch.use_deterministic_algorithms(True)` and fixed seeds. Also set `CUBLAS_WORKSPACE_CONFIG=:4096:8`, or deterministic mode raises errors on cuBLAS calls |
 | 3 | Compare fp32 with fp16 transfers | fp16 activations or KV checkpoints change downstream results, so exact match no longer holds | fp16 is a separate, labelled mode in the communication experiment only. Correctness runs and checkpoints stay fp32 |
 | 4 | At most one worker serves a layer range per epoch, enforced by leases | Leases measured only on the coordinator's clock detect failures but don't prevent stale messages. Epoch checks at receivers are what stop a stale worker | State it as: epochs keep the system safe, leases detect failures. Every receiver drops messages whose epoch is below its current one |
-| 5 | Coordinator schedules the next decode step after a token returns | One batch in flight means only one stage is busy, so pipeline throughput equals single-GPU throughput | Keep at least S micro-batches in flight (S = number of stages), each a group of requests. This window is your credit limit |
+| 5 | Coordinator schedules the next decode step after a token returns | One batch in flight means only one stage is busy, so throughput is no better than one GPU, and worse once network hops are added | Keep at least S micro-batches in flight (S = number of stages), each a group of requests. This window is your credit limit |
 | 6 | Restarted coordinator replays the log and resumes | Missing ordering rules. A stage could still hold a lease granted before the crash | Write the new epoch to the log and fsync before sending Reconfigure. After restart, wait one full lease period before declaring failures or granting the next epoch |
 | 7 | Client receives each token exactly once | Holds inside the coordinator, but a client whose stream drops on coordinator restart has no way to resume | Submit carries a client request ID, so a resubmitted request isn't processed twice. TokenStream takes `resume_from_step`, and the coordinator re-sends from the log |
 | 8 | Log of accepted requests, emitted steps and epochs | fsync per token per request is very slow | Group commit: one fsync per decode iteration for all token records. Request acceptance and epoch changes fsync before they are acknowledged |
@@ -41,7 +41,7 @@ Each row is a statement in the scope report, why it is wrong or incomplete, and 
 | 10 | Strategy B: KV checkpoint plus short replay | Checkpoint destination isn't defined. Node-local SSD only helps a process restarted on the same node | B = crashed stage restarts on the same GPU, reloads weights and the last KV checkpoint from local SSD, then replays tokens since it. C = standby already has weights and KV. The difference (weight load time) is what the comparison measures |
 | 11 | Stream KV to standby every k tokens | For a batch of 32, all layers produce about 1.8 MB of new KV per step. Across Gigabit that is about 16 ms per step, which competes with activation traffic | Put the standby on the same node as most stages. Send only the new KV, batched every k steps. Hold standby KV copies in pinned host RAM, not GPU memory |
 | 12 | Messages may be dropped | gRPC over TCP doesn't drop. Drops come only from your proxy, and nothing says who retries | The coordinator re-issues a step after a timeout. Receivers ignore a ForwardBatch or TokenResult they have already seen, keyed on (epoch, request, step) |
-| 13 | Five 11 GB GPUs across two nodes | How the GPUs are split between nodes, and the standby's GPU type, aren't given. If standby and failed stage differ in GPU type, post-recovery speed and outputs change | Fix the layout. For example: node A (2080 Ti) runs stages 1–2 and the standby; node B (1080 Ti) runs stages 3–4. The promoted standby keeps the failed stage's layer range; no re-balancing |
+| 13 | Five 11 GB GPUs across two nodes | How the GPUs are split between nodes, and the standby's GPU type, aren't given. If standby and failed stage differ in GPU type, post-recovery speed and outputs change | Fix the layout. For example: node A (2080 Ti) runs stages 1–2 and the standby; node B (1080 Ti) runs stages 3–4. The promoted standby keeps the failed stage's layer range; no re-balancing. Run exact-match recovery tests on one node, where all GPUs are the same type. When the 2080 Ti standby replaces a 1080 Ti stage, report match rate instead |
 | 14 | Qwen2.5-1.5B split across 3–4 GPUs | It fits on one 11 GB GPU, so a reviewer will ask why pipeline it | One sentence: the size is chosen so a single-GPU reference exists for correctness checking. The fault-tolerance results don't depend on model size |
 
 Two implementation notes:
@@ -87,9 +87,9 @@ Dates assume final submission around Nov 29, 2026.
 | Phase | Dates | Gate |
 | --- | --- | --- |
 | 0 · Setup | Nov 8–9 | Golden outputs saved; empty services start and exchange Heartbeat |
-| 1 · Pipeline baseline | Nov 10–13 | 4-stage pipeline matches golden at batch size 1 |
+| 1 · Pipeline baseline | Nov 10–13 | 3-stage pipeline on one node matches golden at batch size 1 (fourth GPU kept for the standby) |
 | 2 · Fault-tolerance core | Nov 14–17 | Tier 1 complete |
-| 3 · Recovery strategies and durability | Nov 18–21 | **Feature freeze Nov 21** |
+| 3 · Recovery strategies and durability | Nov 18–21 | **Feature freeze Nov 21**: all three strategies run on one node (3 stages plus standby) |
 | 4 · Experiments | Nov 22–26 | Experiment matrix run on two nodes |
 | 5 · Report and demo | Nov 27–29 | Submission |
 
@@ -127,6 +127,7 @@ The schedule is the biggest risk. Each technical risk below has a cheaper fallba
 | Standby out of memory with all KV copies | Low | Keep copies in pinned host RAM; load only the failed stage's KV on promotion |
 | Write-ahead log fsync too slow | Medium | Group commit per iteration; measure and report the cost |
 | PyTorch 2.4.1 / CUDA 11.8 issue on Pascal | Low | Check in Phase 0 on both GPU types before writing model code |
+| Own layer loop doesn't match HF bit for bit (different attention code or op order) | Medium | Run the HF reference with eager attention in fp32. If it still differs, use your own loop in one process as the golden output and report agreement with HF separately |
 
 ## Open questions
 
