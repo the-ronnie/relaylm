@@ -19,21 +19,25 @@ Findings:
 
 ## Phase 1: pipeline baseline (Nov 10–13)
 
-- [ ] Own layer loop and KV cache; matches HF on one GPU token for token
-- [ ] Stage server owning a layer range; ForwardBatch with tensors as raw bytes plus dtype and shape
-- [ ] Last stage samples greedily and sends TokenResult
-- [ ] Coordinator with Submit/TokenStream, request table and step scheduler
-- [ ] Continuous batching with S micro-batches in flight; Release frees KV slots
+- [x] Own layer loop and KV cache; matches HF on one GPU token for token — `relaylm/model/`; bit-exact logits vs HF on CPU, 20/20 golden on both GPU types
+- [x] Stage server owning a layer range; ForwardBatch with tensors as raw bytes plus dtype and shape — `relaylm/stage/runtime.py`
+- [x] Last stage samples greedily and sends TokenResult
+- [x] Coordinator with Submit/TokenStream, request table and step scheduler — `relaylm/coordinator/scheduler.py`
+- [x] Continuous batching with S micro-batches in flight; Release frees KV slots
 - [x] Correctness checker (diff against golden, first step where output diverges) — done early in Phase 0: `relaylm/correctness.py`, `scripts/compare_golden.py`
 
-**Gate:** 3-stage pipeline on one node matches golden at batch size 1; throughput rises with micro-batches. The node's fourth GPU is kept for the standby.
+**Gate: passed Nov 7** on gnode058 (4× RTX 2080 Ti) and gnode042 (4× GTX 1080 Ti). 3-stage pipeline matches golden 20/20 one at a time and also 20/20 with all 20 prompts batched; 3 micro-batches give 2.74× (2080 Ti) and 2.62× (1080 Ti) the throughput of 1. Results in `results/phase1/`.
+
+Findings:
+- Batching didn't change any token for these 20 prompts × 64 tokens, because attention runs per request with the same shapes as batch size 1; only the linear layers see the whole batch.
+- Throughput is low in absolute terms (about 140 tok/s, about 270 ms per token per request at 48 concurrent requests) and identical on both GPU types: stages are CPU-bound at about 3 ms per request per batch, launching attention kernels one request at a time. Batching attention across requests would speed this up but may change rounding.
 
 ## Phase 2: fault-tolerance core (Nov 14–17)
 
 - [ ] Heartbeats, leases on the coordinator clock with safety margin, failure declaration
 - [ ] Epochs and Reconfigure; every receiver rejects older epochs
 - [ ] Strategy A, a replacement stage rebuilds KV by replaying prompt plus generated tokens
-- [ ] Dedup on (request, step) before the client stream
+- [x] Dedup on (request, step) before the client stream — done early in Phase 1 (`Scheduler.on_tokens`)
 - [ ] Fault scripts (kill -9, SIGSTOP/SIGCONT) with fixed seeds; protocol test per guarantee
 
 **Gate (tier 1 complete):** kill a stage mid-generation, output still matches golden, zombie test passes.

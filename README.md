@@ -7,11 +7,12 @@ RelayLM splits one decoder-only model across 3–4 GPU workers and keeps serving
 ## Docs
 
 - [Project plan and scope review](docs/PLAN.md): corrections to the scope report, revised scope tiers, timeline, experiments, risks
-- [Checklist](CHECKLIST.md): phase-by-phase tasks with owners
+- [Checklist](CHECKLIST.md): phase-by-phase tasks and gates
 
 ## Status
 
-Phase 0 (setup) done on Nov 7, except booking the two-node allocation: wire protocol, tensor encoding, membership with leases, worker heartbeats, launcher, golden outputs for Qwen2.5-0.5B on both GPU types. The model itself is not split yet (Phase 1).
+- Phase 0 (setup): done Nov 7, except booking the two-node allocation.
+- Phase 1 (pipeline baseline): our own Qwen2 layer loop split across 3 stage processes over gRPC, continuous batching over several micro-batches in flight, streaming client. Awaiting review. Failure handling starts in Phase 2.
 
 ## Setup
 
@@ -39,9 +40,14 @@ Compute nodes don't mount `/share1` and can't reach the login node, but they do 
 ## Run
 
 ```bash
-python -m pytest -q                                                   # all tests
-python -m relaylm.launch --config configs/local.toml --duration 10 --check   # Phase 0 gate
+python -m pytest -q                                          # all tests (tiny random model, CPU)
+python -m relaylm.launch --config configs/local.toml         # coordinator + 3 stages + standby
+python -m relaylm.client --prompt "The capital of France is" # in another shell
+python -m relaylm.bench --requests 48 --max-new-tokens 64    # load test
+python scripts/phase1_gate.py --config configs/local.toml    # golden match + micro-batch speedup
 ```
+
+`configs/local.toml` loads Qwen2.5-0.5B (about 2 GB of fp32 weights across the stages). The launcher prints where each process logs; the cluster is ready once the coordinator has configured the pipeline (epoch 1).
 
 On Ada:
 
@@ -49,7 +55,8 @@ On Ada:
 mkdir -p logs/slurm
 sbatch --constraint=2080ti slurm/check_gpu.sbatch      # env check + golden outputs, RTX 2080 Ti
 sbatch --nodelist=gnode002 slurm/check_gpu.sbatch      # same on an untagged (GTX 1080 Ti) node
-sbatch slurm/one_node.sbatch                           # Phase 0 gate on one 4-GPU node
+sbatch slurm/one_node.sbatch                           # cluster starts and heartbeats (Phase 0 gate)
+sbatch --constraint=2080ti slurm/phase1_gate.sbatch    # Phase 1 gate on one 4-GPU node
 python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080-ti}.jsonl
 ```
 
@@ -61,9 +68,12 @@ python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080
 | `relaylm/rpc/` | Generated gRPC code (committed) |
 | `relaylm/config.py` | Cluster config from TOML (`configs/`) |
 | `relaylm/tensor_codec.py` | Tensors as raw bytes + dtype + shape |
-| `relaylm/coordinator/` | Coordinator: membership, leases (more in later phases) |
-| `relaylm/stage/` | Stage and standby workers |
-| `relaylm/launch.py` | Start every process from one config |
+| `relaylm/model/` | Our Qwen2 layer loop (`qwen2.py`), KV cache, weight loading |
+| `relaylm/coordinator/` | Coordinator: membership and leases, pipeline configuration, scheduler |
+| `relaylm/stage/` | Stage and standby workers; `runtime.py` is a stage's data path |
+| `relaylm/client.py`, `relaylm/bench.py` | Streaming client and load generator |
+| `relaylm/launch.py` | Start every process from one config (`Cluster` class) |
+| `scripts/phase1_gate.py` | Phase 1 gate |
 | `relaylm/reference.py`, `scripts/make_golden.py` | Single-process reference and golden outputs |
 | `relaylm/correctness.py`, `scripts/compare_golden.py` | Token-by-token comparison |
 | `scripts/check_env.py` | GPU, PyTorch and determinism check |
