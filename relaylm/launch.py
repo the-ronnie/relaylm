@@ -3,9 +3,10 @@
     python -m relaylm.launch --config configs/local.toml               # run until Ctrl-C
     python -m relaylm.launch --config configs/local.toml --duration 10 --check
 
-Each process logs to <log-dir>/<name>.log. The timed run starts once every worker has
-registered with the coordinator. With --check, the exit code is 0 only if every configured
-worker is still registered and alive when the run ends (the Phase 0 gate).
+Each process logs to <log-dir>/<name>.log. The cluster is ready once every worker has
+registered and the coordinator has configured the pipeline (epoch >= 1); the timed run
+starts then. With --check, the exit code is 0 only if every worker is still alive when
+the run ends.
 
 GPU assignment: a worker's `gpu` is an index into the GPUs this launcher can see. If
 CUDA_VISIBLE_DEVICES is already set (SLURM does this), the index picks from that list.
@@ -59,15 +60,6 @@ def query_status(address: str, timeout_s: float = 5.0) -> pb.StatusReply:
                 time.sleep(0.2)
 
 
-def all_registered(config: cfg.ClusterConfig) -> bool:
-    try:
-        status = query_status(config.coordinator.address, timeout_s=0.5)
-    except grpc.RpcError:
-        return False
-    alive = {w.worker_id for w in status.workers if w.state == "alive"}
-    return all(w.id in alive for w in config.workers)
-
-
 def print_status(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
     seen = {w.worker_id: w for w in status.workers}
     print(f"\nepoch {status.epoch}")
@@ -85,31 +77,104 @@ def print_status(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
     return ok
 
 
+class Cluster:
+    """Coordinator + workers as child processes. Usable as a context manager."""
+
+    def __init__(self, config_path: str | Path, log_dir: str | Path | None = None,
+                 microbatches: int | None = None, quiet: bool = False):
+        self.config_path = str(Path(config_path).resolve())
+        self.config = cfg.with_overrides(cfg.load(self.config_path), microbatches)
+        self.microbatches = microbatches
+        self.log_dir = Path(log_dir or f"logs/{datetime.now():%Y%m%d-%H%M%S}")
+        self.quiet = quiet
+        self.procs: dict[str, subprocess.Popen] = {}
+        self._logs = []
+
+    @property
+    def address(self) -> str:
+        return self.config.coordinator.address
+
+    def start(self) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        coord = [sys.executable, "-m", "relaylm.coordinator.server", "--config", self.config_path]
+        if self.microbatches is not None:
+            coord += ["--microbatches", str(self.microbatches)]
+        commands = [("coordinator", coord, dict(os.environ))]
+        for w in self.config.workers:
+            commands.append((w.id, [sys.executable, "-m", "relaylm.stage.server",
+                                    "--config", self.config_path, "--worker", w.id],
+                             gpu_env(w, os.environ)))
+        if not self.quiet:
+            print(f"logs in {self.log_dir}/")
+        for name, cmd, env in commands:
+            log_file = open(self.log_dir / f"{name}.log", "w")
+            self._logs.append(log_file)
+            self.procs[name] = subprocess.Popen(cmd, env=env, stdout=log_file,
+                                                stderr=subprocess.STDOUT)
+            if not self.quiet:
+                gpu = env.get("CUDA_VISIBLE_DEVICES", "-") if name != "coordinator" else "-"
+                print(f"started {name:<12} pid {self.procs[name].pid:<8} "
+                      f"CUDA_VISIBLE_DEVICES={gpu}")
+
+    def exited(self) -> list[str]:
+        return [n for n, p in self.procs.items() if p.poll() is not None]
+
+    def is_ready(self) -> bool:
+        try:
+            status = query_status(self.address, timeout_s=0.5)
+        except grpc.RpcError:
+            return False
+        alive = {w.worker_id for w in status.workers if w.state == "alive"}
+        return status.epoch >= 1 and all(w.id in alive for w in self.config.workers)
+
+    def wait_ready(self, timeout_s: float = 300, stop=lambda: False) -> tuple[bool, list[str]]:
+        """Returns (ready, crashed process names)."""
+        start = time.monotonic()
+        while not stop() and time.monotonic() - start < timeout_s:
+            crashed = self.exited()
+            if crashed:
+                return False, crashed
+            if self.is_ready():
+                if not self.quiet:
+                    print(f"pipeline ready after {time.monotonic() - start:.1f}s")
+                return True, []
+            time.sleep(0.5)
+        return False, []
+
+    def stop(self) -> None:
+        for p in self.procs.values():
+            if p.poll() is None:
+                p.terminate()
+        for p in self.procs.values():
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        for f in self._logs:
+            f.close()
+
+    def __enter__(self) -> "Cluster":
+        self.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", required=True)
     parser.add_argument("--duration", type=float, default=0,
-                        help="seconds to run once every worker has registered; 0 = until Ctrl-C")
-    parser.add_argument("--startup-timeout", type=float, default=120,
-                        help="seconds to wait for every worker to register")
+                        help="seconds to run once the pipeline is ready; 0 = until Ctrl-C")
+    parser.add_argument("--startup-timeout", type=float, default=300,
+                        help="seconds to wait for the pipeline to become ready")
+    parser.add_argument("--microbatches", type=int, default=None)
     parser.add_argument("--check", action="store_true",
                         help="exit non-zero unless every worker is alive at the end")
     parser.add_argument("--log-dir", default=None)
     args = parser.parse_args(argv)
 
-    config = cfg.load(args.config)
-    log_dir = Path(args.log_dir or f"logs/{datetime.now():%Y%m%d-%H%M%S}")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    config_path = str(config.source)
-
-    commands = [("coordinator", [sys.executable, "-m", "relaylm.coordinator.server",
-                                 "--config", config_path], dict(os.environ))]
-    for w in config.workers:
-        commands.append((w.id, [sys.executable, "-m", "relaylm.stage.server",
-                                "--config", config_path, "--worker", w.id],
-                         gpu_env(w, os.environ)))
-
-    procs: dict[str, subprocess.Popen] = {}
+    cluster = Cluster(args.config, args.log_dir, args.microbatches)
     stop = False
 
     def request_stop(signum, frame):
@@ -119,66 +184,36 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
 
-    print(f"logs in {log_dir}/")
+    ok = False
     try:
-        for name, cmd, env in commands:
-            log_file = open(log_dir / f"{name}.log", "w")
-            procs[name] = subprocess.Popen(cmd, env=env, stdout=log_file,
-                                           stderr=subprocess.STDOUT)
-            gpu = env.get("CUDA_VISIBLE_DEVICES", "-") if name != "coordinator" else "-"
-            print(f"started {name:<12} pid {procs[name].pid:<8} CUDA_VISIBLE_DEVICES={gpu}")
-
-        def exited():
-            return [n for n, p in procs.items() if p.poll() is not None]
-
-        # Startup (imports, later model loading) can take a while, so the timed run only
-        # begins once every worker has registered.
-        started = time.monotonic()
-        ready, crashed = False, []
-        while not stop and time.monotonic() - started < args.startup_timeout:
-            crashed = exited()
-            if crashed:
-                break
-            if all_registered(config):
-                ready = True
-                break
-            time.sleep(0.5)
+        cluster.start()
+        ready, crashed = cluster.wait_ready(args.startup_timeout, stop=lambda: stop)
         if ready:
-            print(f"all {len(config.workers)} workers registered after "
-                  f"{time.monotonic() - started:.1f}s")
             deadline = time.monotonic() + args.duration if args.duration else None
             while not stop and (deadline is None or time.monotonic() < deadline):
-                crashed = exited()
+                crashed = cluster.exited()
                 if crashed:
                     break
                 time.sleep(0.2)
         elif not crashed and not stop:
-            print(f"not every worker registered within {args.startup_timeout:.0f}s")
-
-        ok = ready and not crashed
+            print(f"pipeline not ready within {args.startup_timeout:.0f}s")
         for name in crashed:
-            print(f"{name} exited early with code {procs[name].returncode}; "
-                  f"see {log_dir / (name + '.log')}")
-        if procs["coordinator"].poll() is None:
+            print(f"{name} exited early with code {cluster.procs[name].returncode}; "
+                  f"see {cluster.log_dir / (name + '.log')}")
+        ok = ready and not crashed
+        if "coordinator" not in cluster.exited():
             try:
-                ok &= print_status(query_status(config.coordinator.address), config)
+                ok &= print_status(query_status(cluster.address), cluster.config)
             except grpc.RpcError as e:
                 print(f"could not reach coordinator: {e.code().name}")
                 ok = False
         else:
             ok = False
     finally:
-        for p in procs.values():
-            if p.poll() is None:
-                p.terminate()
-        for p in procs.values():
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
+        cluster.stop()
 
     if args.check:
-        print("\nPhase 0 gate:", "PASS" if ok else "FAIL")
+        print("\ncluster check:", "PASS" if ok else "FAIL")
         return 0 if ok else 1
     return 0
 

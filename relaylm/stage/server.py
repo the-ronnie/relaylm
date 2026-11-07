@@ -1,6 +1,9 @@
-"""Stage or standby worker process. Phase 0: gRPC server plus heartbeats; no model yet.
+"""Stage or standby worker process.
 
     python -m relaylm.stage.server --config configs/local.toml --worker stage0
+
+A stage loads its layer range at startup, then waits for the coordinator to configure it.
+The standby only heartbeats for now; it gets the full model in Phase 3.
 """
 
 from __future__ import annotations
@@ -18,22 +21,27 @@ from relaylm import config as cfg
 from relaylm import log as relaylog
 from relaylm.rpc import relaylm_pb2 as pb
 from relaylm.rpc import relaylm_pb2_grpc as pb_grpc
+from relaylm.stage.runtime import StageRuntime
 
 log = logging.getLogger("stage")
 
 
 class StageService(pb_grpc.StageServicer):
-    def Forward(self, request, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "Forward is added in Phase 1")
+    def __init__(self, runtime: StageRuntime):
+        self.runtime = runtime
 
-    def GrantCredit(self, request, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "GrantCredit is added in Phase 1")
+    def Forward(self, request, context):
+        return self.runtime.forward(request)
 
     def Reconfigure(self, request, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "Reconfigure is added in Phase 2")
+        return self.runtime.reconfigure(request)
 
     def Release(self, request, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "Release is added in Phase 1")
+        return self.runtime.release(request)
+
+    def GrantCredit(self, request, context):
+        context.abort(grpc.StatusCode.UNIMPLEMENTED,
+                      "credit-based flow control is a tier-3 feature")
 
 
 class StandbyService(pb_grpc.StandbyServicer):
@@ -59,6 +67,7 @@ class Heartbeater:
         self.registered = threading.Event()
         self.fenced = threading.Event()  # coordinator declared this incarnation failed
         self.sent = 0
+        self.epoch_seen = lambda: 0
 
     def start(self) -> None:
         self._thread.start()
@@ -72,6 +81,7 @@ class Heartbeater:
         unreachable_logged = False
         while True:
             try:
+                self.request.epoch_seen = self.epoch_seen()
                 reply = self._stub.Heartbeat(self.request, timeout=self.interval_s)
                 self.sent += 1
                 unreachable_logged = False
@@ -91,36 +101,82 @@ class Heartbeater:
                 return
 
 
-def detect_gpu_name() -> str:
-    try:
-        import torch
-    except ImportError:
-        return "unknown (no torch)"
-    if not torch.cuda.is_available():
-        return "cpu"
-    return torch.cuda.get_device_name(0)
+def pick_device():
+    import torch
+
+    if torch.cuda.is_available():
+        return torch.device("cuda"), torch.cuda.get_device_name(0)
+    return torch.device("cpu"), "cpu"
+
+
+def set_torch_threads(config: cfg.ClusterConfig, spec: cfg.WorkerConfig, device) -> int:
+    """Give each stage process a fair share of CPU threads.
+
+    By default every process uses all cores, so stages on one machine fight for them and
+    can't overlap. On a GPU the CPU only launches kernels, so one thread is enough.
+    RELAYLM_TORCH_THREADS overrides.
+    """
+    import os
+
+    import torch
+
+    threads = int(os.environ.get("RELAYLM_TORCH_THREADS", "0"))
+    if not threads:
+        if device.type == "cuda":
+            threads = 1
+        else:
+            neighbours = sum(1 for w in config.stages if w.host == spec.host)
+            threads = max(1, (os.cpu_count() or 1) // max(1, neighbours))
+    torch.set_num_threads(threads)
+    return threads
 
 
 class Worker:
     def __init__(self, config: cfg.ClusterConfig, worker_id: str, port: int | None = None,
-                 coordinator_address: str | None = None, gpu_name: str | None = None):
+                 coordinator_address: str | None = None, gpu_name: str | None = None,
+                 load_model: bool = True):
         self.spec = config.worker(worker_id)
+        model = None
+        if load_model and self.spec.role == "stage":
+            model, gpu_name = self._load_model(config, gpu_name)
+        elif gpu_name is None:
+            gpu_name = pick_device()[1]
+        self.runtime = StageRuntime(worker_id, model)
+
         self._port = self.spec.port if port is None else port
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
-        pb_grpc.add_StageServicer_to_server(StageService(), self._server)
+        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16))
+        pb_grpc.add_StageServicer_to_server(StageService(self.runtime), self._server)
         if self.spec.role == "standby":
             pb_grpc.add_StandbyServicer_to_server(StandbyService(), self._server)
         self.heartbeater = Heartbeater(
             coordinator_address or config.coordinator.address, self.spec,
-            config.timing.heartbeat_interval_s, gpu_name or detect_gpu_name(),
+            config.timing.heartbeat_interval_s, gpu_name or "unknown",
         )
+        self.heartbeater.epoch_seen = lambda: self.runtime.epoch
         self.port: int | None = None
+
+    def _load_model(self, config: cfg.ClusterConfig, gpu_name: str | None):
+        from relaylm.determinism import enable_determinism
+        from relaylm.model.qwen2 import StageModel
+        from relaylm.model.spec import resolve_model_dir
+
+        enable_determinism(0)
+        device, detected = pick_device()
+        set_torch_threads(config, self.spec, device)
+        start = time.perf_counter()
+        model_dir = resolve_model_dir(config.model.name, config.model.revision)
+        a, b = self.spec.layers
+        model = StageModel.load(model_dir, a, b, device)
+        log.info("%s loaded layers [%d, %d) on %s in %.1fs", self.spec.id, a, b, detected,
+                 time.perf_counter() - start)
+        return model, gpu_name or detected
 
     def start(self) -> int:
         self.port = self._server.add_insecure_port(f"[::]:{self._port}")
         if self.port == 0:
             raise RuntimeError(f"could not bind port {self._port}")
         self._server.start()
+        self.runtime.start()
         self.heartbeater.start()
         log.info("%s (%s) listening on port %d, layers=%s, gpu=%s", self.spec.id,
                  self.spec.role, self.port, self.spec.layers, self.heartbeater.request.gpu_name)
@@ -129,6 +185,7 @@ class Worker:
     def stop(self, grace: float = 1.0) -> None:
         self.heartbeater.stop()
         self._server.stop(grace).wait()
+        self.runtime.stop()
 
     def wait(self) -> None:
         self._server.wait_for_termination()
@@ -145,7 +202,7 @@ def main(argv: list[str] | None = None) -> None:
     worker.start()
 
     def shutdown(signum, frame):
-        log.info("shutting down (signal %d)", signum)
+        log.info("shutting down (signal %d); stats %s", signum, worker.runtime.stats)
         threading.Thread(target=worker.stop, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)

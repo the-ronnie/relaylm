@@ -2,6 +2,29 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
+
+
+def device_tag_from_name(name: str) -> str:
+    """'NVIDIA GeForce RTX 2080 Ti' -> 'rtx-2080-ti'; used to name golden files."""
+    name = re.sub(r"^nvidia\s+(geforce\s+)?", "", name.lower())
+    return re.sub(r"[^a-z0-9]+", "-", name).strip("-") or "cpu"
+
+
+def first_gpu_name() -> str | None:
+    """Name of the first visible GPU without starting CUDA in this process."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=30, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    names = [line.strip() for line in out.splitlines() if line.strip()]
+    return names[0] if names else None
+
 
 def arch_supported(major: int, minor: int, arch_list: list[str]) -> bool:
     """Can a PyTorch build with these compiled architectures run on an sm_<major><minor> GPU?

@@ -24,7 +24,8 @@ def wait_for(predicate, timeout=3.0):
 def cluster(fast_config):
     coordinator = Coordinator(fast_config)
     coordinator.start()
-    workers = {w.id: Worker(fast_config, w.id, gpu_name="test-gpu") for w in fast_config.workers}
+    workers = {w.id: Worker(fast_config, w.id, gpu_name="test-gpu", load_model=False)
+               for w in fast_config.workers}
     for w in workers.values():
         w.start()
     channel = grpc.insecure_channel(fast_config.coordinator.address)
@@ -62,9 +63,18 @@ def test_stopped_worker_is_declared_failed(cluster):
     assert set(others.values()) == {"alive"}
 
 
-def test_unimplemented_rpcs_say_which_phase(cluster):
+def test_pipeline_not_configured_without_models(cluster):
+    # Workers without a model refuse Reconfigure, so the epoch stays at 0.
+    coordinator, workers, stub = cluster
+    assert wait_for(lambda: all(w.heartbeater.registered.is_set() for w in workers.values()))
+    time.sleep(0.2)
+    assert stub.Status(pb.StatusRequest()).epoch == 0
+    assert not coordinator.ready.is_set()
+
+
+def test_unimplemented_rpcs_say_why(cluster):
     _, _, stub = cluster
     with pytest.raises(grpc.RpcError) as err:
-        list(stub.Submit(pb.SubmitRequest(prompt="hi")))
+        stub.GrantCredit(pb.Credit())
     assert err.value.code() is grpc.StatusCode.UNIMPLEMENTED
-    assert "Phase 1" in err.value.details()
+    assert "tier-3" in err.value.details()

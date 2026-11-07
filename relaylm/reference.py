@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass
 
 
@@ -23,12 +22,12 @@ def device_tag(device) -> str:
     """Short, filename-safe name for the hardware a golden file was made on."""
     import torch
 
+    from relaylm.gpu import device_tag_from_name
+
     device = torch.device(device)
     if device.type != "cuda":
         return device.type
-    name = torch.cuda.get_device_name(device).lower()
-    name = re.sub(r"^nvidia\s+(geforce\s+)?", "", name)
-    return re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+    return device_tag_from_name(torch.cuda.get_device_name(device))
 
 
 def load_model(name: str, revision: str, device):

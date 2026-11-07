@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 ROLES = ("stage", "standby")
@@ -29,6 +29,16 @@ class Timing:
     # Extra wait on top of the lease before declaring failure. Leases are measured only on
     # the coordinator's clock, so this absorbs network delay and scheduling jitter.
     safety_margin_s: float = 0.5
+
+
+@dataclass(frozen=True)
+class SchedulerConfig:
+    # Micro-batch groups in flight at once; 0 = one per stage, enough to keep every
+    # stage busy. Each request belongs to one group for its whole life.
+    microbatches: int = 0
+    max_batch_requests: int = 32      # requests per micro-batch
+    max_batch_tokens: int = 4096      # tokens per micro-batch iteration (prompt tokens + 1 per decode)
+    max_new_tokens: int = 64          # used when a request doesn't say
 
 
 @dataclass(frozen=True)
@@ -61,7 +71,12 @@ class ClusterConfig:
     timing: Timing
     coordinator: CoordinatorConfig
     workers: tuple[WorkerConfig, ...]
+    scheduler: SchedulerConfig = SchedulerConfig()
     source: Path | None = None
+
+    @property
+    def microbatches(self) -> int:
+        return self.scheduler.microbatches or len(self.stages)
 
     def worker(self, worker_id: str) -> WorkerConfig:
         for w in self.workers:
@@ -99,6 +114,7 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
     try:
         model = ModelConfig(**data["model"])
         timing = Timing(**data.get("timing", {}))
+        scheduler = SchedulerConfig(**data.get("scheduler", {}))
         c = data["coordinator"]
         coordinator = CoordinatorConfig(host=_host(c["host"]), port=int(c["port"]))
         workers = tuple(
@@ -115,9 +131,17 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
     except (KeyError, TypeError) as e:
         raise ConfigError(f"malformed config: {e}") from e
 
-    config = ClusterConfig(model, timing, coordinator, workers, source)
+    config = ClusterConfig(model, timing, coordinator, workers, scheduler, source)
     validate(config)
     return config
+
+
+def with_overrides(config: ClusterConfig, microbatches: int | None = None) -> ClusterConfig:
+    if microbatches is None:
+        return config
+    if microbatches < 0:
+        raise ConfigError("microbatches must be >= 0")
+    return replace(config, scheduler=replace(config.scheduler, microbatches=microbatches))
 
 
 def load(path: str | Path) -> ClusterConfig:
@@ -147,6 +171,11 @@ def validate(config: ClusterConfig) -> None:
             raise ConfigError(f"{w.id}: a stage needs a layer range")
         if w.role == "standby" and w.layers is not None:
             raise ConfigError(f"{w.id}: the standby holds all layers; give it no layer range")
+
+    s = config.scheduler
+    if s.microbatches < 0 or s.max_batch_requests < 1 or s.max_batch_tokens < 1 \
+            or s.max_new_tokens < 1:
+        raise ConfigError("scheduler values must be positive (microbatches may be 0)")
 
     stages = config.stages
     if not stages:

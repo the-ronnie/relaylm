@@ -3,8 +3,9 @@
 // Rules every message follows:
 // - Every pipeline message carries the configuration `epoch`. A receiver rejects any
 //   message whose epoch is below its current one (fencing).
-// - Every per-request entry carries `request_id` and `step`. Step 0 is the prefill; step n
-//   produces the n-th generated token. (request_id, step) is the deduplication key.
+// - Every per-request entry carries `request_id` and `step`: the number of tokens this
+//   request had generated before the iteration. Step 0 is the prefill (it produces
+//   generated token 1); step n produces token n+1. (request_id, step) is the dedup key.
 // - Tensors travel as raw little-endian bytes with a dtype name and shape (see Tensor).
 //
 // Message names from the scope report map to these messages:
@@ -43,7 +44,8 @@ message SubmitRequest {
 
 message TokenEvent {
   string request_id = 1;
-  uint32 step = 2;                   // 1-based index of the generated token
+  uint32 step = 2;                   // 1-based index of the generated token; 0 = no token
+                                     // in this event (explicit failure or cancellation)
   int64 token_id = 3;
   string text = 4;                   // decoded piece, may be empty
   bool finished = 5;                 // last event of the request
