@@ -18,4 +18,6 @@ source scripts/ada_env.sh
 echo "node $(hostname), job $SLURM_JOB_ID"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 python scripts/check_env.py
-python scripts/make_golden.py --model "${MODEL:-Qwen/Qwen2.5-0.5B}" --device cuda
+MODEL=${MODEL:-Qwen/Qwen2.5-0.5B}
+scripts/download_model.sh "$MODEL" > /dev/null   # cached on this node's /scratch
+python scripts/make_golden.py --model "$MODEL" --device cuda

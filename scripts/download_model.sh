@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Download model weights into the Hugging Face cache. On Ada, run this on the login node:
-# compute nodes may have no internet access.
+# Download model weights into the Hugging Face cache ($HF_HOME). On Ada, SLURM jobs call
+# this themselves: compute nodes have internet and cache weights on their local /scratch.
 #   scripts/download_model.sh Qwen/Qwen2.5-0.5B
 set -euo pipefail
 MODEL=${1:-Qwen/Qwen2.5-0.5B}

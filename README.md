@@ -31,9 +31,10 @@ source ~/miniforge3/etc/profile.d/conda.sh
 PIP_NO_CACHE_DIR=1 scripts/setup_env.sh cu118
 # "NoWritablePkgsDirError": your ~/.condarc points pkgs_dirs at a node-local path;
 # prefix the command above with CONDA_PKGS_DIRS=$HOME/miniforge3/pkgs
-source scripts/ada_env.sh                 # every new shell: env + HF cache on /share1
-scripts/download_model.sh Qwen/Qwen2.5-0.5B
+source scripts/ada_env.sh                 # every new shell: env, model cache, job ports
 ```
+
+Compute nodes don't mount `/share1` and can't reach the login node, but they do have internet: jobs download model weights into the node's local `/scratch/$USER/hf_cache` on first use.
 
 ## Run
 

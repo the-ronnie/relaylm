@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from relaylm.determinism import enable_determinism  # noqa: E402
+from relaylm.gpu import arch_supported  # noqa: E402
 
 
 def fixed_computation(torch, device):
@@ -78,10 +79,10 @@ def main() -> int:
         info = {"device": str(dev)}
         if dev.type == "cuda":
             props = torch.cuda.get_device_properties(dev)
-            sm = f"sm_{props.major}{props.minor}"
-            info.update(name=props.name, capability=sm,
+            info.update(name=props.name, capability=f"sm_{props.major}{props.minor}",
                         memory_gb=round(props.total_memory / 2**30, 1),
-                        supported_by_build=sm in report["arch_list"])
+                        supported_by_build=arch_supported(props.major, props.minor,
+                                                          report["arch_list"]))
             checks[f"{dev}_supported"] = info["supported_by_build"]
         else:
             info["name"] = platform.processor() or "cpu"
