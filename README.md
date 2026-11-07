@@ -13,7 +13,7 @@ RelayLM splits one decoder-only model across 3–4 GPU workers and keeps serving
 
 - Phase 0 (setup): done Nov 7, except booking the two-node allocation.
 - Phase 1 (pipeline baseline): done Nov 7. Our own Qwen2 layer loop split across 3 stage processes over gRPC, continuous batching over several micro-batches in flight, streaming client.
-- Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate running on Ada.
+- Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase2/`); awaiting review.
 
 ## How recovery works
 

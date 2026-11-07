@@ -34,13 +34,19 @@ Findings:
 
 ## Phase 2: fault-tolerance core (Nov 14–17)
 
-- [ ] Heartbeats, leases on the coordinator clock with safety margin, failure declaration
-- [ ] Epochs and Reconfigure; every receiver rejects older epochs
-- [ ] Strategy A, a replacement stage rebuilds KV by replaying prompt plus generated tokens
+- [x] Heartbeats, leases on the coordinator clock with safety margin, failure declaration — `relaylm/coordinator/membership.py`, control loop in `relaylm/coordinator/server.py`
+- [x] Epochs and Reconfigure; every receiver rejects older epochs — stages (`relaylm/stage/runtime.py`) and coordinator (`Scheduler.on_tokens`); a fenced worker exits with code 3
+- [x] Strategy A, a replacement stage rebuilds KV by replaying prompt plus generated tokens — `Scheduler.resume`; token-by-token replay by default (exact), single-prefill replay as an option
 - [x] Dedup on (request, step) before the client stream — done early in Phase 1 (`Scheduler.on_tokens`)
-- [ ] Fault scripts (kill -9, SIGSTOP/SIGCONT) with fixed seeds; protocol test per guarantee
+- [x] Fault scripts (kill -9, SIGSTOP/SIGCONT) with fixed seeds; protocol test per guarantee — `relaylm/faults.py`, `scripts/phase2_gate.py`; `tests/test_recovery.py`, `tests/test_stage_runtime.py`, `tests/test_faults.py`
 
-**Gate (tier 1 complete):** kill a stage mid-generation, output still matches golden, zombie test passes.
+**Gate (tier 1 complete): passed Nov 8** on gnode059 (4× RTX 2080 Ti) and gnode042 (4× GTX 1080 Ti). Six seeded kill -9 trials at batch size 1 all matched golden exactly; a kill with all 20 prompts in flight gave 20/20 exact with no replay mismatches; a pause shorter than the lease caused no recovery; the zombie was fenced (exit 3) and every stream stayed in order without repeats. Results in `results/phase2/`.
+
+Findings:
+- A stall after a kill is detection + reconfiguration + replay. Detection takes lease + margin (about 2.5 s), unless the coordinator's own send to the first stage fails, which is noticed at once. Reconfiguration takes about 0.01 s if the spare already holds the layers, 0.3–1.5 s if it has to load them. Exact replay costs about 0.1 s per generated token for a single request (the same as normal decoding); with 20 requests in flight, 70 tokens replayed in about 1 s.
+- Measured stalls: 1.5–1.7 s for a killed first stage, 3.6 s for a stage killed early in a request, up to 6.5 s when 49 tokens had to be replayed. The prefill replay mode would cut replay to one pass but may change rounding (kept off: exact matching decided Nov 8).
+- The first gate run (`results/phase2/gnode062_rtx-2080-ti_run1.json`) passed but showed slow paths: the coordinator retried a dead first stage until its lease ran out (4.2 s stall), stopped checking leases during a reconfiguration, and gRPC channels carried reconnect backoff over from a dead peer. Fixed: unreachable stages are replaced at once, leases are checked while waiting, connections are fresh per epoch.
+- In the gate the zombie never got a stale result through to anyone (0 refused), most likely because its heartbeat is rejected right after it resumes and it exits before its send thread delivers anything. The in-process zombie test checks that stale sends are refused.
 
 ## Phase 3: recovery strategies and durability (Nov 18–21)
 
@@ -74,4 +80,4 @@ Findings:
 - [ ] Confirm whether any Project 38 code exists
 - [ ] Book two-node allocation for Nov 22–26
 - [ ] Decide standby GPU type and node
-- [ ] Decide behaviour after the standby is promoted (fall back to A, or new standby)
+- [ ] Decide behaviour after the standby is promoted (fall back to A, or new standby) — Phase 2 behaviour: a restarted worker rejoins as a spare (launcher `--restart`) and the next failure uses it; with no spare the coordinator waits. Still open for strategy C: which worker becomes the new standby
