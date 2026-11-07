@@ -1,4 +1,5 @@
-"""Scheduler logic with a fake pipeline: batching, groups, dedup, finishing, cancellation."""
+"""Scheduler logic with a fake pipeline: batching, groups, dedup, finishing, cancellation,
+and pause/resume with replay after a failure."""
 
 import threading
 import time
@@ -37,10 +38,11 @@ class FakePipeline:
             return self.batches[:n]
 
 
-def make(microbatches=1, max_requests=8, max_tokens=4096, accept=True):
+def make(microbatches=1, max_requests=8, max_tokens=4096, accept=True, replay="exact",
+         on_lost=lambda reason: None, clock=time.monotonic):
     pipe = FakePipeline(accept)
-    s = Scheduler(SchedulerSettings(microbatches, max_requests, max_tokens, 4, 1000),
-                  {EOS}, pipe.send, pipe.release)
+    s = Scheduler(SchedulerSettings(microbatches, max_requests, max_tokens, 4, 1000, replay),
+                  {EOS}, pipe.send, pipe.release, clock=clock, on_lost=on_lost)
     s.set_epoch(1)
     s.start()
     return s, pipe
@@ -156,17 +158,136 @@ def test_cancel_waiting_and_running(stop_after):
     assert pipe.released == ["a"]
 
 
-def test_refused_batch_fails_requests_explicitly(stop_after):
-    s, pipe = make(accept=False)
+def test_refused_batch_asks_for_recovery_and_request_keeps_running(stop_after):
+    lost = threading.Event()
+    s, pipe = make(accept=False, on_lost=lambda reason: lost.set())
     stop_after(s)
     r = Request("a", [1], max_new_tokens=3)
     s.submit(r)
     pipe.wait_batches(1)
-    deadline = time.time() + 2
-    while r.events.empty() and time.time() < deadline:
-        time.sleep(0.01)
-    ev = r.events.get_nowait()
-    assert ev.finished and ev.finish_reason == "error" and ev.error
+    assert lost.wait(2)
+    time.sleep(0.05)
+    assert r.events.empty() and r.state.value == "running"
+    assert len(pipe.batches) == 1          # the group waits for the recovery
+
+
+def tokens_of(batch):
+    return tensor_codec.decode_numpy(batch.token_ids).tolist()
+
+
+def slots_of(batch):
+    return [(x.step, x.num_tokens, x.kv_length) for x in batch.slots]
+
+
+def test_pause_fences_old_epoch_and_resume_replays_exactly(stop_after):
+    s, pipe = make(max_requests=8)
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=6)
+    s.submit(r)
+    answer(s, pipe.wait_batches(1)[0], {"a": 9})
+    answer(s, pipe.wait_batches(2)[1], {"a": 8})
+    lost = pipe.wait_batches(3)[2]                        # step 2 in flight when a stage dies
+
+    s.pause()
+    assert not answer(s, lost, {"a": 7}).accepted         # old epoch is fenced
+    time.sleep(0.05)
+    assert len(pipe.batches) == 3                         # nothing sent while paused
+
+    replay = s.resume(2)
+    assert (replay.requests, replay.tokens, replay.caught_up_at) == (1, 2, None)
+    p0 = pipe.wait_batches(4)[3]                          # prompt again, same shapes as before
+    assert p0.epoch == 2 and slots_of(p0) == [(0, 2, 0)] and tokens_of(p0) == [5, 6]
+    assert answer(s, p0, {"a": 9}).accepted
+    p1 = pipe.wait_batches(5)[4]                          # feeds back the token already sent
+    assert slots_of(p1) == [(1, 1, 2)] and tokens_of(p1) == [9]
+    answer(s, p1, {"a": 8})
+    assert replay.caught_up_at is not None and replay.mismatches == 0
+    p2 = pipe.wait_batches(6)[5]                          # back where it was
+    assert slots_of(p2) == [(2, 1, 3)] and tokens_of(p2) == [8]
+    answer(s, p2, {"a": 7})
+
+    evs = events(r)
+    assert [(e.step, e.token_id) for e in evs] == [(1, 9), (2, 8), (3, 7)]   # once, in order
+    assert s.stats["replayed_tokens"] == 2 and s.stats["stale_rejected"] == 1
+
+
+def test_replay_mismatch_is_counted_and_sent_token_kept(stop_after):
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5], max_new_tokens=6)
+    s.submit(r)
+    answer(s, pipe.wait_batches(1)[0], {"a": 9})
+    pipe.wait_batches(2)
+    s.pause()
+    replay = s.resume(2)
+    answer(s, pipe.wait_batches(3)[2], {"a": 4})          # recomputed step 0 differs
+    nxt = pipe.wait_batches(4)[3]
+    assert tokens_of(nxt) == [9]                          # the client's token is what counts
+    assert replay.mismatches == 1 and s.stats["replay_mismatches"] == 1
+    assert [e.token_id for e in events(r)] == [9]
+
+
+def test_prefill_replay_recomputes_everything_in_one_iteration(stop_after):
+    s, pipe = make(replay="prefill")
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=6)
+    s.submit(r)
+    answer(s, pipe.wait_batches(1)[0], {"a": 9})
+    answer(s, pipe.wait_batches(2)[1], {"a": 8})
+    pipe.wait_batches(3)
+    s.pause()
+    replay = s.resume(2)
+    b = pipe.wait_batches(4)[3]
+    assert slots_of(b) == [(2, 4, 0)] and tokens_of(b) == [5, 6, 9, 8]
+    answer(s, b, {"a": 7})                                # a new token, sent to the client
+    assert replay.caught_up_at is not None
+    assert slots_of(pipe.wait_batches(5)[4]) == [(3, 1, 4)]
+    assert [e.token_id for e in events(r)] == [9, 8, 7]
+
+
+def test_request_without_tokens_just_prefills_again(stop_after):
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5], max_new_tokens=3)
+    s.submit(r)
+    pipe.wait_batches(1)
+    s.pause()
+    replay = s.resume(2)
+    assert replay.requests == 1 and replay.tokens == 0 and replay.caught_up_at is not None
+    answer(s, pipe.wait_batches(2)[1], {"a": 9})
+    assert [e.token_id for e in events(r)] == [9]
+
+
+def test_cancel_while_paused_finishes_at_once(stop_after):
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5], max_new_tokens=5)
+    s.submit(r)
+    pipe.wait_batches(1)
+    s.pause()
+    s.cancel("a")
+    assert events(r)[-1].finish_reason == "cancelled"
+    assert s.resume(2).requests == 0
+
+
+def test_resume_needs_a_newer_epoch(stop_after):
+    s, _ = make()
+    stop_after(s)
+    with pytest.raises(ValueError):
+        s.resume(1)
+
+
+def test_oldest_inflight_age_uses_the_clock(stop_after):
+    now = [100.0]
+    s, pipe = make(clock=lambda: now[0])
+    stop_after(s)
+    assert s.oldest_inflight_age() == 0
+    s.submit(Request("a", [5], max_new_tokens=3))
+    pipe.wait_batches(1)
+    now[0] = 107.5
+    assert s.oldest_inflight_age() == 7.5
+    s.pause()
+    assert s.oldest_inflight_age() == 0
 
 
 def test_rejects_too_long_and_duplicate(stop_after):

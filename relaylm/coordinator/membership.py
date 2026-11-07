@@ -51,7 +51,8 @@ class Membership:
         self._clock = clock
         self._lock = threading.Lock()
         self._members: dict[str, Member] = {}
-        # Configuration epoch. Fixed at 0 until reconfiguration is added in Phase 2.
+        # Latest installed configuration epoch (0 = not configured yet). Set by the
+        # coordinator after every stage accepted it.
         self.epoch = 0
 
     def heartbeat(self, worker_id: str, role: str, address: str, gpu_name: str,

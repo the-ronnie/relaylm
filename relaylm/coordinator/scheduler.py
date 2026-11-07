@@ -7,6 +7,14 @@ previous step produced. With G >= number of stages, every stage can be busy at o
 Whenever a group's tokens come back, the group is rebuilt for the next iteration: finished
 requests leave, waiting requests join (continuous batching), and survivors send their
 latest token. A new request's first iteration is its prefill (all prompt tokens).
+
+Recovery (strategy A): when the coordinator declares a failure it pauses the scheduler,
+which forgets every micro-batch in flight and rejects results of the old epoch. Once the
+new epoch is installed, resume() makes every running request rebuild its KV cache from
+the prompt: in "exact" mode one step at a time, feeding back the tokens already sent, so
+the cache is rebuilt by the same operations as before. Results for steps the client
+already has are compared with what was sent and dropped, so the client sees each token
+once and in order.
 """
 
 from __future__ import annotations
@@ -29,6 +37,10 @@ from relaylm.rpc import relaylm_pb2 as pb
 
 log = logging.getLogger("scheduler")
 
+# A request still running after this many recoveries fails explicitly instead of looping
+# forever (for example, a request that crashes a stage every time).
+MAX_RECOVERIES_PER_REQUEST = 10
+
 
 @dataclass(frozen=True)
 class SchedulerSettings:
@@ -37,6 +49,7 @@ class SchedulerSettings:
     max_batch_tokens: int
     default_max_new_tokens: int
     max_context: int
+    replay: str = "exact"
 
 
 class State(str, Enum):
@@ -52,6 +65,11 @@ class Request:
     max_new_tokens: int
     events: "queue.Queue[pb.TokenEvent]" = field(default_factory=queue.Queue)
     generated: list[int] = field(default_factory=list)
+    # Next step to compute. Equal to len(generated) except while replaying after a
+    # recovery, when it counts back up from 0.
+    cursor: int = 0
+    prefill_replay: bool = False      # "prefill" replay: next iteration recomputes everything
+    recoveries: int = 0
     state: State = State.WAITING
     group: int | None = None
     cancelled: bool = False
@@ -61,11 +79,30 @@ class Request:
     finished_at: float | None = None
 
 
+@dataclass
+class Replay:
+    """What one resume() had to recompute, filled in as replayed results come back."""
+    epoch: int
+    started_at: float
+    requests: int = 0                 # running requests that lost their KV cache
+    tokens: int = 0                   # generated tokens to recompute
+    recomputed: int = 0
+    mismatches: int = 0               # recomputed tokens that differ from the sent ones
+    pending: set = field(default_factory=set)   # requests not yet back where they were
+    caught_up_at: float | None = None
+
+    @property
+    def catch_up_s(self) -> float | None:
+        return None if self.caught_up_at is None else self.caught_up_at - self.started_at
+
+
 class Scheduler:
     def __init__(self, settings: SchedulerSettings, eos_ids: set[int],
                  send: Callable[[pb.ForwardBatch], bool],
-                 release: Callable[[list[str]], None], clock=time.monotonic):
+                 release: Callable[[list[str]], None], clock=time.monotonic,
+                 on_lost: Callable[[str], None] = lambda reason: None):
         self.settings = settings
+        self._on_lost = on_lost
         self.eos_ids = set(eos_ids)
         self._send = send
         self._release = release
@@ -75,12 +112,16 @@ class Scheduler:
         self._waiting: deque[Request] = deque()
         self._groups: list[list[str]] = [[] for _ in range(settings.microbatches)]
         self._busy: list[int | None] = [None] * settings.microbatches  # batch id in flight
-        self._inflight: dict[int, tuple[int, dict[str, int]]] = {}    # batch -> (group, rid->step)
+        # batch id -> (group, request id -> step, time sent)
+        self._inflight: dict[int, tuple[int, dict[str, int], float]] = {}
         self._batch_ids = itertools.count(1)
-        self._epoch = 0
+        self._epoch = 0          # 0 = paused: nothing is sent and every result is refused
         self._stop = False
         self._thread = threading.Thread(target=self._loop, name="scheduler", daemon=True)
-        self.stats = {"batches": 0, "tokens": 0, "finished": 0}
+        self.replay: Replay | None = None     # latest resume() after a pause
+        self.stats = {"batches": 0, "tokens": 0, "finished": 0, "recoveries": 0,
+                      "replayed_tokens": 0, "replay_mismatches": 0, "stale_rejected": 0,
+                      "duplicates_rejected": 0, "send_failures": 0}
 
     # -------------------------------------------------------------- lifecycle
 
@@ -93,10 +134,77 @@ class Scheduler:
             self._cv.notify_all()
         self._thread.join(timeout=5)
 
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
     def set_epoch(self, epoch: int) -> None:
+        """First configuration: start scheduling under this epoch."""
+        self.resume(epoch)
+
+    def pause(self) -> None:
+        """Stop sending and fence the current epoch: its batches count as lost."""
         with self._cv:
+            if self._epoch:
+                log.info("paused at epoch %d with %d micro-batches in flight", self._epoch,
+                         len(self._inflight))
+            self._epoch = 0
+            self._inflight.clear()
+            self._busy = [None] * self.settings.microbatches
+            self._cv.notify_all()
+
+    def resume(self, epoch: int) -> Replay:
+        """Start scheduling under a new epoch. Every running request lost its KV cache on
+        every stage, so it starts again from the prompt (see the module docstring)."""
+        released = []
+        with self._cv:
+            if epoch <= self._epoch:
+                raise ValueError(f"epoch {epoch} is not newer than {self._epoch}")
+            now = self._clock()
+            replay = Replay(epoch, now)
+            for r in list(self._requests.values()):
+                if r.state is not State.RUNNING:
+                    continue
+                if r.cancelled:
+                    self._finish(r, "cancelled")
+                    released.append(r.id)
+                    continue
+                r.recoveries += 1
+                if r.recoveries > MAX_RECOVERIES_PER_REQUEST:
+                    self._finish(r, "error",
+                                 error=f"gave up after {MAX_RECOVERIES_PER_REQUEST} recoveries")
+                    released.append(r.id)
+                    continue
+                n = len(r.generated)
+                replay.requests += 1
+                replay.tokens += n
+                if n and self.settings.replay == "prefill":
+                    r.cursor, r.prefill_replay = n, True
+                    replay.pending.add(r.id)
+                else:
+                    r.cursor, r.prefill_replay = 0, False
+                    if n:
+                        replay.pending.add(r.id)
+            if not replay.pending:
+                replay.caught_up_at = now
+            if replay.requests:
+                self.stats["recoveries"] += 1
+            self.replay = replay
             self._epoch = epoch
             self._cv.notify_all()
+        if replay.requests:
+            log.info("epoch %d: replaying %d requests (%d generated tokens, %s mode)", epoch,
+                     replay.requests, replay.tokens, self.settings.replay)
+        if released:
+            self._release(released)
+        return replay
+
+    def oldest_inflight_age(self) -> float:
+        """Seconds since the oldest micro-batch still in flight was sent (0 if none)."""
+        with self._cv:
+            if not self._inflight:
+                return 0.0
+            return self._clock() - min(sent for _, _, sent in self._inflight.values())
 
     # -------------------------------------------------------------- client side
 
@@ -137,12 +245,15 @@ class Scheduler:
         released = []
         with self._cv:
             if result.epoch != self._epoch:
-                return pb.Ack(accepted=False, current_epoch=self._epoch, reason="stale epoch")
+                self.stats["stale_rejected"] += 1
+                return pb.Ack(accepted=False, current_epoch=self._epoch,
+                              reason=f"epoch {result.epoch} != current {self._epoch}")
             entry = self._inflight.pop(result.batch_id, None)
             if entry is None:
+                self.stats["duplicates_rejected"] += 1
                 return pb.Ack(accepted=False, current_epoch=self._epoch,
                               reason="unknown or duplicate batch")
-            group, expected = entry
+            group, expected, _ = entry
             self._busy[group] = None
             now = self._clock()
             answered = set()
@@ -150,9 +261,19 @@ class Scheduler:
                 r = self._requests.get(t.request_id)
                 # Accept exactly the next step of a running request: (request, step) dedup.
                 if (r is None or r.state is not State.RUNNING
-                        or expected.get(t.request_id) != t.step or t.step != len(r.generated)):
+                        or expected.get(t.request_id) != t.step or t.step != r.cursor):
                     continue
                 answered.add(r.id)
+                r.cursor += 1
+                if t.step < len(r.generated):     # replay: the client already has this one
+                    self._replayed(r, t.step, t.token_id, now)
+                    if r.cancelled:
+                        self._finish(r, "cancelled")
+                        released.append(r.id)
+                    continue
+                if r.prefill_replay:
+                    r.prefill_replay = False
+                    self._caught_up(r, now)
                 r.generated.append(t.token_id)
                 self.stats["tokens"] += 1
                 if r.first_token_at is None:
@@ -179,10 +300,36 @@ class Scheduler:
 
     # -------------------------------------------------------------- internals
 
+    def _replayed(self, r: Request, step: int, token_id: int, now: float) -> None:
+        self.stats["replayed_tokens"] += 1
+        replay = self.replay
+        if replay is not None:
+            replay.recomputed += 1
+        if token_id != r.generated[step]:
+            self.stats["replay_mismatches"] += 1
+            if replay is not None:
+                replay.mismatches += 1
+            log.warning("%s: replayed step %d gave token %d, but %d was sent; keeping the "
+                        "sent one", r.id, step, token_id, r.generated[step])
+        if r.cursor == len(r.generated):
+            self._caught_up(r, now)
+
+    def _caught_up(self, r: Request, now: float) -> None:
+        replay = self.replay
+        if replay is None or r.id not in replay.pending:
+            return
+        replay.pending.discard(r.id)
+        if not replay.pending:
+            replay.caught_up_at = now
+            log.info("epoch %d: replay caught up after %.3fs", replay.epoch,
+                     now - replay.started_at)
+
     def _finish(self, r: Request, reason: str, error: str = "", notify_client=True) -> None:
         r.state = State.FINISHED
         r.finish_reason = reason
         r.finished_at = self._clock()
+        if self.replay is not None and r.id in self.replay.pending:
+            self._caught_up(r, r.finished_at)   # nothing left to replay for it
         if r.group is not None and r.id in self._groups[r.group]:
             self._groups[r.group].remove(r.id)
         self._requests.pop(r.id, None)
@@ -212,19 +359,23 @@ class Scheduler:
         slots, tokens, expected = [], [], {}
         for rid in self._groups[group]:
             r = self._requests[rid]
-            n = len(r.generated)
-            if n == 0:
+            n = r.cursor
+            if r.prefill_replay:       # prompt + every generated token in one pass
+                slot = pb.RequestSlot(request_id=rid, step=n,
+                                      num_tokens=len(r.prompt_ids) + n, kv_length=0)
+                tokens += r.prompt_ids + r.generated
+            elif n == 0:
                 slot = pb.RequestSlot(request_id=rid, step=0, num_tokens=len(r.prompt_ids),
                                       kv_length=0)
                 tokens += r.prompt_ids
-            else:
+            else:                      # during replay, generated[n - 1] was already sent
                 slot = pb.RequestSlot(request_id=rid, step=n, num_tokens=1,
                                       kv_length=len(r.prompt_ids) + n - 1)
-                tokens.append(r.generated[-1])
+                tokens.append(r.generated[n - 1])
             slots.append(slot)
             expected[rid] = slot.step
         batch_id = next(self._batch_ids)
-        self._inflight[batch_id] = (group, expected)
+        self._inflight[batch_id] = (group, expected, self._clock())
         self._busy[group] = batch_id
         self.stats["batches"] += 1
         return pb.ForwardBatch(epoch=self._epoch, batch_id=batch_id, slots=slots,
@@ -250,24 +401,12 @@ class Scheduler:
                 if self._stop:
                     return
             for batch in batches:
-                if not self._send(batch):
-                    self._fail_batch(batch, "first stage did not accept the batch")
-
-    def _fail_batch(self, batch: pb.ForwardBatch, error: str) -> None:
-        """Phase 1 has no recovery: requests in a lost batch fail explicitly."""
-        released = []
-        with self._cv:
-            entry = self._inflight.pop(batch.batch_id, None)
-            if entry is None:
-                return
-            group, expected = entry
-            self._busy[group] = None
-            for rid in expected:
-                r = self._requests.get(rid)
-                if r is not None:
-                    self._finish(r, "error", error=error)
-                    released.append(rid)
-            self._cv.notify_all()
-        log.error("batch %d failed: %s", batch.batch_id, error)
-        if released:
-            self._release(released)
+                if self._send(batch):
+                    continue
+                with self._cv:
+                    current = batch.epoch == self._epoch and batch.batch_id in self._inflight
+                    self.stats["send_failures"] += 1
+                if current:
+                    # The batch stays in flight (its group waits). The coordinator installs
+                    # a new epoch, and the replay recomputes it; requests never fail here.
+                    self._on_lost(f"first stage did not accept batch {batch.batch_id}")

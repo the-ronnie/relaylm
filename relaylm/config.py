@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 ROLES = ("stage", "standby")
+REPLAY_MODES = ("exact", "prefill")
 
 
 class ConfigError(ValueError):
@@ -29,6 +30,11 @@ class Timing:
     # Extra wait on top of the lease before declaring failure. Leases are measured only on
     # the coordinator's clock, so this absorbs network delay and scheduling jitter.
     safety_margin_s: float = 0.5
+    # A micro-batch with no result after this long is treated as lost: the coordinator
+    # installs a new epoch and replays. Crashes and pauses are caught sooner by leases.
+    step_timeout_s: float = 30.0
+    # How long a stage may take to apply Reconfigure, including a spare loading weights.
+    reconfigure_timeout_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,12 @@ class SchedulerConfig:
     max_batch_requests: int = 32      # requests per micro-batch
     max_batch_tokens: int = 4096      # tokens per micro-batch iteration (prompt tokens + 1 per decode)
     max_new_tokens: int = 64          # used when a request doesn't say
+    # How requests rebuild their KV cache after a reconfiguration (strategy A).
+    # exact: the prompt, then each generated token one step at a time, so the cache is
+    #   rebuilt by the same operations as before (bit-identical at batch size 1).
+    # prefill: prompt plus generated tokens in one pass. Faster, but the different shapes
+    #   can change rounding, so outputs may diverge; report match rate.
+    replay: str = "exact"
 
 
 @dataclass(frozen=True)
@@ -156,6 +168,9 @@ def validate(config: ClusterConfig) -> None:
         raise ConfigError("timing values must be positive")
     if t.lease_s < 2 * t.heartbeat_interval_s:
         raise ConfigError("lease_s must cover at least two heartbeat intervals")
+    if t.step_timeout_s <= t.lease_s + t.safety_margin_s or t.reconfigure_timeout_s <= 0:
+        raise ConfigError("step_timeout_s must be longer than lease_s + safety_margin_s, "
+                          "so leases catch crashes first")
 
     ids = [w.id for w in config.workers]
     if len(set(ids)) != len(ids):
@@ -176,6 +191,8 @@ def validate(config: ClusterConfig) -> None:
     if s.microbatches < 0 or s.max_batch_requests < 1 or s.max_batch_tokens < 1 \
             or s.max_new_tokens < 1:
         raise ConfigError("scheduler values must be positive (microbatches may be 0)")
+    if s.replay not in REPLAY_MODES:
+        raise ConfigError(f"scheduler.replay must be one of {REPLAY_MODES}")
 
     stages = config.stages
     if not stages:

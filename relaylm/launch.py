@@ -2,11 +2,16 @@
 
     python -m relaylm.launch --config configs/local.toml               # run until Ctrl-C
     python -m relaylm.launch --config configs/local.toml --duration 10 --check
+    python -m relaylm.launch --config configs/local.toml --restart     # supervise workers
 
 Each process logs to <log-dir>/<name>.log. The cluster is ready once every worker has
 registered and the coordinator has configured the pipeline (epoch >= 1); the timed run
 starts then. With --check, the exit code is 0 only if every worker is still alive when
 the run ends.
+
+With --restart, a worker that exits (killed, crashed, or fenced by the coordinator) is
+started again; it registers as a new incarnation and becomes a spare. Process ids are
+kept in <log-dir>/pids.json for the fault tools (python -m relaylm.faults).
 
 GPU assignment: a worker's `gpu` is an index into the GPUs this launcher can see. If
 CUDA_VISIBLE_DEVICES is already set (SLURM does this), the index picks from that list.
@@ -15,10 +20,12 @@ CUDA_VISIBLE_DEVICES is already set (SLURM does this), the index picks from that
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -62,7 +69,8 @@ def query_status(address: str, timeout_s: float = 5.0) -> pb.StatusReply:
 
 def print_status(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
     seen = {w.worker_id: w for w in status.workers}
-    print(f"\nepoch {status.epoch}")
+    print(f"\nepoch {status.epoch}" + (f", pipeline {' -> '.join(status.pipeline)}"
+                                       if status.pipeline else ""))
     print(f"{'worker':<10} {'role':<8} {'state':<8} {'beats':>6} {'lease ms':>9}  gpu")
     ok = True
     for spec in config.workers:
@@ -78,17 +86,29 @@ def print_status(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
 
 
 class Cluster:
-    """Coordinator + workers as child processes. Usable as a context manager."""
+    """Coordinator + workers as child processes. Usable as a context manager.
+
+    With restart=True a supervisor thread starts any worker that exits again (never the
+    coordinator), so a killed or fenced worker comes back as a spare.
+    """
 
     def __init__(self, config_path: str | Path, log_dir: str | Path | None = None,
-                 microbatches: int | None = None, quiet: bool = False):
+                 microbatches: int | None = None, quiet: bool = False,
+                 restart: bool = False, restart_delay_s: float = 0.5):
         self.config_path = str(Path(config_path).resolve())
         self.config = cfg.with_overrides(cfg.load(self.config_path), microbatches)
         self.microbatches = microbatches
         self.log_dir = Path(log_dir or f"logs/{datetime.now():%Y%m%d-%H%M%S}")
         self.quiet = quiet
+        self.restart = restart
+        self.restart_delay_s = restart_delay_s
         self.procs: dict[str, subprocess.Popen] = {}
+        self.restarts: list[tuple[str, int]] = []      # (worker, exit code), in order
+        self._commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self._logs = []
+        self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._supervisor: threading.Thread | None = None
 
     @property
     def address(self) -> str:
@@ -107,14 +127,51 @@ class Cluster:
         if not self.quiet:
             print(f"logs in {self.log_dir}/")
         for name, cmd, env in commands:
-            log_file = open(self.log_dir / f"{name}.log", "w")
-            self._logs.append(log_file)
-            self.procs[name] = subprocess.Popen(cmd, env=env, stdout=log_file,
-                                                stderr=subprocess.STDOUT)
+            self._commands[name] = (cmd, env)
+            self._spawn(name, mode="w")
             if not self.quiet:
                 gpu = env.get("CUDA_VISIBLE_DEVICES", "-") if name != "coordinator" else "-"
                 print(f"started {name:<12} pid {self.procs[name].pid:<8} "
                       f"CUDA_VISIBLE_DEVICES={gpu}")
+        if self.restart:
+            self._supervisor = threading.Thread(target=self._supervise, name="supervisor",
+                                                daemon=True)
+            self._supervisor.start()
+
+    def _spawn(self, name: str, mode: str) -> None:
+        cmd, env = self._commands[name]
+        log_file = open(self.log_dir / f"{name}.log", mode)
+        self._logs.append(log_file)
+        with self._lock:
+            self.procs[name] = subprocess.Popen(cmd, env=env, stdout=log_file,
+                                                stderr=subprocess.STDOUT)
+            self._write_pids()
+
+    def _write_pids(self) -> None:
+        pids = {n: p.pid for n, p in self.procs.items()}
+        (self.log_dir / "pids.json").write_text(json.dumps(pids, indent=1) + "\n")
+
+    def _supervise(self) -> None:
+        while not self._stopping.wait(0.2):
+            for name, proc in list(self.procs.items()):
+                if name == "coordinator" or proc.poll() is None:
+                    continue
+                if self._stopping.wait(self.restart_delay_s):
+                    return
+                self.restarts.append((name, proc.returncode))
+                if not self.quiet:
+                    print(f"{name} exited with code {proc.returncode}; restarting")
+                self._spawn(name, mode="a")
+
+    def pid(self, name: str) -> int:
+        with self._lock:
+            return self.procs[name].pid
+
+    def signal(self, name: str, sig: int) -> int:
+        """Send a signal to one process; returns its pid."""
+        pid = self.pid(name)
+        os.kill(pid, sig)
+        return pid
 
     def exited(self) -> list[str]:
         return [n for n, p in self.procs.items() if p.poll() is not None]
@@ -142,9 +199,16 @@ class Cluster:
         return False, []
 
     def stop(self) -> None:
+        self._stopping.set()
+        if self._supervisor is not None:
+            self._supervisor.join(timeout=5)
         for p in self.procs.values():
             if p.poll() is None:
-                p.terminate()
+                try:
+                    os.kill(p.pid, signal.SIGCONT)   # a paused process can't handle SIGTERM
+                    p.terminate()
+                except ProcessLookupError:
+                    pass
         for p in self.procs.values():
             try:
                 p.wait(timeout=10)
@@ -172,9 +236,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true",
                         help="exit non-zero unless every worker is alive at the end")
     parser.add_argument("--log-dir", default=None)
+    parser.add_argument("--restart", action="store_true",
+                        help="restart workers that exit (they rejoin as spares)")
     args = parser.parse_args(argv)
 
-    cluster = Cluster(args.config, args.log_dir, args.microbatches)
+    cluster = Cluster(args.config, args.log_dir, args.microbatches, restart=args.restart)
     stop = False
 
     def request_stop(signum, frame):
@@ -191,7 +257,8 @@ def main(argv: list[str] | None = None) -> int:
         if ready:
             deadline = time.monotonic() + args.duration if args.duration else None
             while not stop and (deadline is None or time.monotonic() < deadline):
-                crashed = cluster.exited()
+                crashed = cluster.exited() if not args.restart else \
+                    [n for n in cluster.exited() if n == "coordinator"]
                 if crashed:
                     break
                 time.sleep(0.2)

@@ -10,8 +10,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 
-import grpc
-
+from relaylm.channels import channel
 from relaylm.rpc import relaylm_pb2 as pb
 from relaylm.rpc import relaylm_pb2_grpc as pb_grpc
 
@@ -37,7 +36,7 @@ class Generation:
 
 
 def stub_for(address: str) -> pb_grpc.CoordinatorStub:
-    return pb_grpc.CoordinatorStub(grpc.insecure_channel(address))
+    return pb_grpc.CoordinatorStub(channel(address))
 
 
 def generate(stub: pb_grpc.CoordinatorStub, prompt: str = "",

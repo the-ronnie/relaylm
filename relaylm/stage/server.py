@@ -3,14 +3,21 @@
     python -m relaylm.stage.server --config configs/local.toml --worker stage0
 
 A stage loads its layer range at startup, then waits for the coordinator to configure it.
-The standby only heartbeats for now; it gets the full model in Phase 3.
+The standby starts without weights; if the coordinator gives it a failed stage's layer
+range, it loads that range then (strategy A). It gets the full model in Phase 3.
+
+If the coordinator rejects this process's heartbeat (it was declared failed, for example
+after a pause longer than its lease), the worker stops taking work and exits with code 3,
+so a supervisor can restart it as a new incarnation.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
+import sys
 import threading
 import time
 from concurrent import futures
@@ -19,11 +26,14 @@ import grpc
 
 from relaylm import config as cfg
 from relaylm import log as relaylog
+from relaylm.channels import SERVER_OPTIONS, channel
 from relaylm.rpc import relaylm_pb2 as pb
 from relaylm.rpc import relaylm_pb2_grpc as pb_grpc
 from relaylm.stage.runtime import StageRuntime
 
 log = logging.getLogger("stage")
+
+EXIT_FENCED = 3
 
 
 class StageService(pb_grpc.StageServicer):
@@ -60,7 +70,7 @@ class Heartbeater:
             worker_id=worker.id, role=worker.role, address=worker.address,
             gpu_name=gpu_name, incarnation=incarnation or time.time_ns(),
         )
-        self._channel = grpc.insecure_channel(coordinator_address)
+        self._channel = channel(coordinator_address)
         self._stub = pb_grpc.CoordinatorStub(self._channel)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="heartbeat", daemon=True)
@@ -68,18 +78,25 @@ class Heartbeater:
         self.fenced = threading.Event()  # coordinator declared this incarnation failed
         self.sent = 0
         self.epoch_seen = lambda: 0
+        self.on_fenced = lambda: None
+        self.running = threading.Event()   # cleared while frozen (fault tests)
+        self.running.set()
 
     def start(self) -> None:
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self.running.set()
         self._thread.join()
         self._channel.close()
 
     def _run(self) -> None:
         unreachable_logged = False
         while True:
+            self.running.wait()
+            if self._stop.is_set():
+                return
             try:
                 self.request.epoch_seen = self.epoch_seen()
                 reply = self._stub.Heartbeat(self.request, timeout=self.interval_s)
@@ -88,7 +105,8 @@ class Heartbeater:
                 if not reply.accepted:
                     if not self.fenced.is_set():
                         log.error("coordinator rejected heartbeat: %s", reply.reason)
-                    self.fenced.set()
+                        self.fenced.set()
+                        self.on_fenced()
                 elif not self.registered.is_set():
                     log.info("registered with coordinator (lease %d ms, epoch %d)",
                              reply.lease_ms, reply.current_epoch)
@@ -132,19 +150,29 @@ def set_torch_threads(config: cfg.ClusterConfig, spec: cfg.WorkerConfig, device)
 
 
 class Worker:
+    """A stage or standby process. load_model=False gives a worker that can't serve layers
+    (heartbeat tests)."""
+
     def __init__(self, config: cfg.ClusterConfig, worker_id: str, port: int | None = None,
                  coordinator_address: str | None = None, gpu_name: str | None = None,
                  load_model: bool = True):
         self.spec = config.worker(worker_id)
-        model = None
-        if load_model and self.spec.role == "stage":
-            model, gpu_name = self._load_model(config, gpu_name)
+        model, loader = None, None
+        if load_model:
+            loader, detected = self._make_loader(config)
+            gpu_name = gpu_name or detected
+            if self.spec.role == "stage":
+                start = time.perf_counter()
+                model = loader(*self.spec.layers)
+                log.info("%s loaded layers %s on %s in %.1fs", self.spec.id,
+                         list(self.spec.layers), detected, time.perf_counter() - start)
         elif gpu_name is None:
             gpu_name = pick_device()[1]
-        self.runtime = StageRuntime(worker_id, model)
+        self.runtime = StageRuntime(worker_id, model, loader)
 
         self._port = self.spec.port if port is None else port
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16))
+        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16),
+                                   options=SERVER_OPTIONS)
         pb_grpc.add_StageServicer_to_server(StageService(self.runtime), self._server)
         if self.spec.role == "standby":
             pb_grpc.add_StandbyServicer_to_server(StandbyService(), self._server)
@@ -153,9 +181,10 @@ class Worker:
             config.timing.heartbeat_interval_s, gpu_name or "unknown",
         )
         self.heartbeater.epoch_seen = lambda: self.runtime.epoch
+        self.heartbeater.on_fenced = self.runtime.fence
         self.port: int | None = None
 
-    def _load_model(self, config: cfg.ClusterConfig, gpu_name: str | None):
+    def _make_loader(self, config: cfg.ClusterConfig):
         from relaylm.determinism import enable_determinism
         from relaylm.model.qwen2 import StageModel
         from relaylm.model.spec import resolve_model_dir
@@ -163,13 +192,25 @@ class Worker:
         enable_determinism(0)
         device, detected = pick_device()
         set_torch_threads(config, self.spec, device)
-        start = time.perf_counter()
         model_dir = resolve_model_dir(config.model.name, config.model.revision)
-        a, b = self.spec.layers
-        model = StageModel.load(model_dir, a, b, device)
-        log.info("%s loaded layers [%d, %d) on %s in %.1fs", self.spec.id, a, b, detected,
-                 time.perf_counter() - start)
-        return model, gpu_name or detected
+
+        def load(layer_start: int, layer_end: int) -> StageModel:
+            return StageModel.load(model_dir, layer_start, layer_end, device)
+
+        return load, detected
+
+    @property
+    def fenced(self) -> threading.Event:
+        return self.heartbeater.fenced
+
+    def freeze(self) -> None:
+        """Stop heartbeating and processing, as if SIGSTOPped (in-process fault tests)."""
+        self.heartbeater.running.clear()
+        self.runtime.running.clear()
+
+    def thaw(self) -> None:
+        self.runtime.running.set()
+        self.heartbeater.running.set()
 
     def start(self) -> int:
         self.port = self._server.add_insecure_port(f"[::]:{self._port}")
@@ -205,8 +246,20 @@ def main(argv: list[str] | None = None) -> None:
         log.info("shutting down (signal %d); stats %s", signum, worker.runtime.stats)
         threading.Thread(target=worker.stop, daemon=True).start()
 
+    def exit_when_fenced():
+        # Nothing on a fenced worker is worth saving, and tearing gRPC down while its
+        # threads still run can abort the process; exit at once with a clear code.
+        worker.fenced.wait()
+        log.error("fenced by the coordinator; exiting so a new incarnation can rejoin "
+                  "(stats %s)", worker.runtime.stats)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(EXIT_FENCED)
+
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
+    threading.Thread(target=exit_when_fenced, name="fence-watch", daemon=True).start()
     worker.wait()
 
 

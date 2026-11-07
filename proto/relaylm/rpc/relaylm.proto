@@ -1,8 +1,10 @@
-// RelayLM wire protocol. Frozen in Phase 0; change it only with both owners agreeing.
+// RelayLM wire protocol. Frozen in Phase 0: add new fields with new numbers, never renumber
+// or reuse one, so older and newer processes still understand each other.
 //
 // Rules every message follows:
 // - Every pipeline message carries the configuration `epoch`. A receiver rejects any
-//   message whose epoch is below its current one (fencing).
+//   message whose epoch is below its current one (fencing). Leases only detect failures;
+//   epochs are what stop a stale worker.
 // - Every per-request entry carries `request_id` and `step`: the number of tokens this
 //   request had generated before the iteration. Step 0 is the prefill (it produces
 //   generated token 1); step n produces token n+1. (request_id, step) is the dedup key.
@@ -113,6 +115,9 @@ message HeartbeatReply {
 
 // ---------------------------------------------------------------- configuration
 
+// Installs a new epoch on one stage. The worker loads the layer range if it doesn't hold
+// it yet (a promoted spare), drops its whole KV cache (strategy A: requests are replayed
+// from the prompt), and from then on accepts only batches of this epoch.
 message ReconfigureRequest {
   uint64 epoch = 1;                  // new epoch; strictly greater than any earlier one
   string worker_id = 2;
@@ -160,9 +165,29 @@ message WorkerStatus {
   uint64 last_heartbeat_age_ms = 8;
 }
 
+// One reconfiguration after a failure (or a lost batch), for tests and experiments.
+message RecoveryEvent {
+  uint64 epoch = 1;                  // epoch the recovery installed
+  string reason = 2;                 // e.g. "stage1 lease expired"
+  repeated string replaced = 3;      // "stage1->standby": failed worker, then its replacement
+  double detect_s = 4;               // last heartbeat of the failed worker -> failure declared
+  double reconfigure_s = 5;          // the successful Reconfigure round, including a spare
+                                     // loading weights
+  double wait_s = 11;                // first sign of trouble -> that round started (waiting
+                                     // for a lease to run out, or for a spare)
+  double catch_up_s = 6;             // new epoch -> every replayed request back where it was
+  bool caught_up = 7;                // false while requests are still replaying
+  uint32 replayed_requests = 8;
+  uint32 replayed_tokens = 9;        // generated tokens recomputed by the replay
+  uint32 replay_mismatches = 10;     // recomputed tokens that differ from the ones already sent
+}
+
 message StatusReply {
   uint64 epoch = 1;
   repeated WorkerStatus workers = 2;
+  repeated string pipeline = 3;      // worker id serving each stage, first to last
+  repeated RecoveryEvent recoveries = 4;
+  map<string, uint64> counters = 5;  // scheduler counters (tokens, stale results rejected, ...)
 }
 
 // ---------------------------------------------------------------- services

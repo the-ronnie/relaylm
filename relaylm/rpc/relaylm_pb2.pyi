@@ -219,10 +219,49 @@ class WorkerStatus(_message.Message):
     last_heartbeat_age_ms: int
     def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., state: _Optional[str] = ..., heartbeats: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., last_heartbeat_age_ms: _Optional[int] = ...) -> None: ...
 
+class RecoveryEvent(_message.Message):
+    __slots__ = ("epoch", "reason", "replaced", "detect_s", "reconfigure_s", "wait_s", "catch_up_s", "caught_up", "replayed_requests", "replayed_tokens", "replay_mismatches")
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    REPLACED_FIELD_NUMBER: _ClassVar[int]
+    DETECT_S_FIELD_NUMBER: _ClassVar[int]
+    RECONFIGURE_S_FIELD_NUMBER: _ClassVar[int]
+    WAIT_S_FIELD_NUMBER: _ClassVar[int]
+    CATCH_UP_S_FIELD_NUMBER: _ClassVar[int]
+    CAUGHT_UP_FIELD_NUMBER: _ClassVar[int]
+    REPLAYED_REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    REPLAYED_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    REPLAY_MISMATCHES_FIELD_NUMBER: _ClassVar[int]
+    epoch: int
+    reason: str
+    replaced: _containers.RepeatedScalarFieldContainer[str]
+    detect_s: float
+    reconfigure_s: float
+    wait_s: float
+    catch_up_s: float
+    caught_up: bool
+    replayed_requests: int
+    replayed_tokens: int
+    replay_mismatches: int
+    def __init__(self, epoch: _Optional[int] = ..., reason: _Optional[str] = ..., replaced: _Optional[_Iterable[str]] = ..., detect_s: _Optional[float] = ..., reconfigure_s: _Optional[float] = ..., wait_s: _Optional[float] = ..., catch_up_s: _Optional[float] = ..., caught_up: bool = ..., replayed_requests: _Optional[int] = ..., replayed_tokens: _Optional[int] = ..., replay_mismatches: _Optional[int] = ...) -> None: ...
+
 class StatusReply(_message.Message):
-    __slots__ = ("epoch", "workers")
+    __slots__ = ("epoch", "workers", "pipeline", "recoveries", "counters")
+    class CountersEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: int
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[int] = ...) -> None: ...
     EPOCH_FIELD_NUMBER: _ClassVar[int]
     WORKERS_FIELD_NUMBER: _ClassVar[int]
+    PIPELINE_FIELD_NUMBER: _ClassVar[int]
+    RECOVERIES_FIELD_NUMBER: _ClassVar[int]
+    COUNTERS_FIELD_NUMBER: _ClassVar[int]
     epoch: int
     workers: _containers.RepeatedCompositeFieldContainer[WorkerStatus]
-    def __init__(self, epoch: _Optional[int] = ..., workers: _Optional[_Iterable[_Union[WorkerStatus, _Mapping]]] = ...) -> None: ...
+    pipeline: _containers.RepeatedScalarFieldContainer[str]
+    recoveries: _containers.RepeatedCompositeFieldContainer[RecoveryEvent]
+    counters: _containers.ScalarMap[str, int]
+    def __init__(self, epoch: _Optional[int] = ..., workers: _Optional[_Iterable[_Union[WorkerStatus, _Mapping]]] = ..., pipeline: _Optional[_Iterable[str]] = ..., recoveries: _Optional[_Iterable[_Union[RecoveryEvent, _Mapping]]] = ..., counters: _Optional[_Mapping[str, int]] = ...) -> None: ...
