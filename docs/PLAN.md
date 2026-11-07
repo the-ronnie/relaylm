@@ -97,7 +97,7 @@ Tier 1 must be complete by the end of Phase 2 (Nov 17). If the hard deadline is 
 
 ## Work plan
 
-Split the work by area so you rarely touch the same files. Rohan owns the model side (model, stages, KV cache, checkpoints). Aman owns the coordinator side (coordinator, membership, log, fault injection). Each phase ends with a gate you can demo. The task checklist is in [CHECKLIST.md](../CHECKLIST.md).
+Each phase ends with a gate you can demo. The task checklist is in [CHECKLIST.md](../CHECKLIST.md).
 
 ## Experiments
 
