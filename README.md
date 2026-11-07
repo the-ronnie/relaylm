@@ -29,6 +29,8 @@ Ada (run on the login node, which has internet):
 git clone git@github.com:the-ronnie/relaylm.git ~/relaylm && cd ~/relaylm
 source ~/miniforge3/etc/profile.d/conda.sh
 PIP_NO_CACHE_DIR=1 scripts/setup_env.sh cu118
+# "NoWritablePkgsDirError": your ~/.condarc points pkgs_dirs at a node-local path;
+# prefix the command above with CONDA_PKGS_DIRS=$HOME/miniforge3/pkgs
 source scripts/ada_env.sh                 # every new shell: env + HF cache on /share1
 scripts/download_model.sh Qwen/Qwen2.5-0.5B
 ```

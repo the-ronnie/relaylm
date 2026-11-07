@@ -39,6 +39,26 @@ def test_launcher_gate_passes(tmp_path):
     assert "registered with coordinator" in (tmp_path / "logs/stage0.log").read_text()
 
 
+@pytest.mark.integration
+def test_launcher_gate_fails_when_a_worker_crashes(tmp_path):
+    import socket
+
+    ports = [free_port() for _ in range(5)]
+    config = tmp_path / "cluster.toml"
+    write_config(config, ports)
+    with socket.socket() as busy:  # stage1 cannot bind its port and exits
+        busy.bind(("", ports[2]))
+        busy.listen()
+        result = subprocess.run(
+            [sys.executable, "-m", "relaylm.launch", "--config", str(config), "--duration", "4",
+             "--check", "--log-dir", str(tmp_path / "logs")],
+            capture_output=True, text=True, timeout=60,
+        )
+    assert result.returncode == 1
+    assert "stage1 exited early" in result.stdout
+    assert "Phase 0 gate: FAIL" in result.stdout
+
+
 def test_gpu_index_picks_from_visible_devices():
     from relaylm.config import WorkerConfig
 

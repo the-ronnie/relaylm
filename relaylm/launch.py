@@ -3,8 +3,9 @@
     python -m relaylm.launch --config configs/local.toml               # run until Ctrl-C
     python -m relaylm.launch --config configs/local.toml --duration 10 --check
 
-Each process logs to <log-dir>/<name>.log. With --check, the exit code is 0 only if every
-configured worker is registered and alive when the run ends (the Phase 0 gate).
+Each process logs to <log-dir>/<name>.log. The timed run starts once every worker has
+registered with the coordinator. With --check, the exit code is 0 only if every configured
+worker is still registered and alive when the run ends (the Phase 0 gate).
 
 GPU assignment: a worker's `gpu` is an index into the GPUs this launcher can see. If
 CUDA_VISIBLE_DEVICES is already set (SLURM does this), the index picks from that list.
@@ -58,6 +59,15 @@ def query_status(address: str, timeout_s: float = 5.0) -> pb.StatusReply:
                 time.sleep(0.2)
 
 
+def all_registered(config: cfg.ClusterConfig) -> bool:
+    try:
+        status = query_status(config.coordinator.address, timeout_s=0.5)
+    except grpc.RpcError:
+        return False
+    alive = {w.worker_id for w in status.workers if w.state == "alive"}
+    return all(w.id in alive for w in config.workers)
+
+
 def print_status(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
     seen = {w.worker_id: w for w in status.workers}
     print(f"\nepoch {status.epoch}")
@@ -79,7 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", required=True)
     parser.add_argument("--duration", type=float, default=0,
-                        help="seconds to run; 0 = until Ctrl-C")
+                        help="seconds to run once every worker has registered; 0 = until Ctrl-C")
+    parser.add_argument("--startup-timeout", type=float, default=120,
+                        help="seconds to wait for every worker to register")
     parser.add_argument("--check", action="store_true",
                         help="exit non-zero unless every worker is alive at the end")
     parser.add_argument("--log-dir", default=None)
@@ -116,15 +128,34 @@ def main(argv: list[str] | None = None) -> int:
             gpu = env.get("CUDA_VISIBLE_DEVICES", "-") if name != "coordinator" else "-"
             print(f"started {name:<12} pid {procs[name].pid:<8} CUDA_VISIBLE_DEVICES={gpu}")
 
-        deadline = time.monotonic() + args.duration if args.duration else None
-        crashed = []
-        while not stop and (deadline is None or time.monotonic() < deadline):
-            crashed = [n for n, p in procs.items() if p.poll() is not None]
+        def exited():
+            return [n for n, p in procs.items() if p.poll() is not None]
+
+        # Startup (imports, later model loading) can take a while, so the timed run only
+        # begins once every worker has registered.
+        started = time.monotonic()
+        ready, crashed = False, []
+        while not stop and time.monotonic() - started < args.startup_timeout:
+            crashed = exited()
             if crashed:
                 break
-            time.sleep(0.2)
+            if all_registered(config):
+                ready = True
+                break
+            time.sleep(0.5)
+        if ready:
+            print(f"all {len(config.workers)} workers registered after "
+                  f"{time.monotonic() - started:.1f}s")
+            deadline = time.monotonic() + args.duration if args.duration else None
+            while not stop and (deadline is None or time.monotonic() < deadline):
+                crashed = exited()
+                if crashed:
+                    break
+                time.sleep(0.2)
+        elif not crashed and not stop:
+            print(f"not every worker registered within {args.startup_timeout:.0f}s")
 
-        ok = not crashed
+        ok = ready and not crashed
         for name in crashed:
             print(f"{name} exited early with code {procs[name].returncode}; "
                   f"see {log_dir / (name + '.log')}")
