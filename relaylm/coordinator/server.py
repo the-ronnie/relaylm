@@ -203,6 +203,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                     for k, v in c.wal.stats.items()} if c.wal else {})}.items()},
             standby=target.worker_id if target else "",
             strategy=c.strategy, run_id=c.run_id,
+            recovering=c._broken is not None or not c.ready.is_set(),
         )
 
     def Submit(self, request, context):
@@ -305,13 +306,17 @@ class Coordinator:
         self.target: Placement | None = None    # strategy C: the standby of this epoch
         self._installing: list[Placement] = []   # the pipeline a Reconfigure round targets
         self.recoveries: list[RecoveryRecord] = []
-        self.stats = {"heartbeats_rejected": 0, "reconfigure_attempts": 0}
+        self.stats = {"heartbeats_rejected": 0, "reconfigure_attempts": 0,
+                      "kv_fallbacks": 0}     # a stage lacked the KV asked for: kept none
         self._lock = threading.Lock()
         self._broken: Breakage | None = None
         self._epoch_counter = 0            # highest epoch ever tried or seen
         self._retry_at = 0.0
         self._excluded: dict[str, int] = {}   # spare -> incarnation that failed Reconfigure
         self._bad_targets: dict[str, int] = {}   # worker -> incarnation that refused standby
+        # Incarnations replaced by a recovery (dead or unreachable, lease maybe not run
+        # out yet): never picked as spare or standby again.
+        self._retired: dict[str, int] = {}
         self._wake = threading.Event()
         self._watchers: dict[str, int] = {}     # request -> client streams attached
         self._watch_lock = threading.Lock()
@@ -572,15 +577,24 @@ class Coordinator:
 
     def _pick_spare(self, p: Placement, alive: dict[str, Member], used: set[str],
                     breakage: Breakage) -> str | None:
-        """A live worker serving nothing to take over p's layers.
+        """A worker to take over p's layers, whose KV is gone: a live worker serving
+        nothing, or p's own worker if it restarted (a new incarnation, empty cache).
 
-        A: one that already holds these layers (a restarted stage), then the standby, then
-        any other. B: only the restarted worker itself (it has the checkpoints), until
-        restart_wait_s has passed. C: the standby first (it has weights and checkpoints).
+        A: one that already holds these layers (the restarted worker), then the standby,
+        then any other. B: only the restarted worker (its disk has the checkpoints),
+        until restart_wait_s has passed. C: the standby first (it has the weights and
+        every stage's checkpoints), then as A.
         """
+        def ok(wid: str, m: Member) -> bool:
+            return (self._excluded.get(wid) != m.incarnation
+                    and self._retired.get(wid) != m.incarnation
+                    and breakage.suspects.get(wid) != m.incarnation)
+
+        own = alive.get(p.worker_id)
+        own_ok = own is not None and own.incarnation != p.incarnation and ok(p.worker_id, own)
         if self.strategy == "B" and (self.membership.now() - breakage.declared_at
                                      < self.config.recovery.restart_wait_s):
-            return None          # the same worker id, restarted, is handled as "usable"
+            return p.worker_id if own_ok else None
         target = self.target.worker_id if self.target else None
 
         def rank(m: Member):
@@ -590,18 +604,20 @@ class Coordinator:
                     m.worker_id)
 
         spares = [m for wid, m in alive.items()
-                  if wid not in used and self._excluded.get(wid) != m.incarnation]
+                  if (wid not in used or (wid == p.worker_id and own_ok)) and ok(wid, m)]
         return min(spares, key=rank).worker_id if spares else None
 
-    def _pick_target(self, pipeline: list[Placement],
-                     alive: dict[str, Member]) -> Placement | None:
+    def _pick_target(self, pipeline: list[Placement], alive: dict[str, Member],
+                     exclude: set[str] = frozenset()) -> Placement | None:
         """Strategy C: the worker to keep KV checkpoints. The configured standby if it
-        serves nothing, else any live worker that serves nothing."""
+        serves nothing, else any live worker that serves nothing (and isn't one being
+        replaced right now)."""
         if self.strategy != "C":
             return None
-        serving = {p.worker_id for p in pipeline}
+        serving = {p.worker_id for p in pipeline} | set(exclude)
         cands = [m for wid, m in alive.items() if wid not in serving
                  and self._excluded.get(wid) != m.incarnation
+                 and self._retired.get(wid) != m.incarnation
                  and self._bad_targets.get(wid) != m.incarnation]
         if not cands:
             return None
@@ -625,13 +641,12 @@ class Coordinator:
 
     def _restore_points(self, new: list[Placement], breakage: Breakage) -> dict[str, int]:
         """Per running request, the KV length every stage of `new` can provide."""
-        lengths = self.scheduler.running_lengths()
-        if not lengths:
+        bounds = self.scheduler.restore_bounds()
+        if not bounds:
             return {}
         if breakage.full_replay:
-            return {rid: 0 for rid in lengths}
-        # Step n + 1 needs generated token n, so at most prompt + generated - 1.
-        points = {rid: p + g - 1 if g else 0 for rid, (p, g) in lengths.items()}
+            return {rid: 0 for rid in bounds}
+        points = {rid: bound for rid, (_, bound) in bounds.items()}
         prev = set(self.pipeline)
         replacements = [p for p in new if p not in prev]
         for p in new:
@@ -644,7 +659,7 @@ class Coordinator:
                 have = held.get(p.worker_id, {})
                 for rid in points:
                     points[rid] = min(points[rid], have.get(rid, 0))
-        return {rid: (n if n >= lengths[rid][0] else 0) for rid, n in points.items()}
+        return {rid: (n if n >= bounds[rid][0] else 0) for rid, n in points.items()}
 
     def _query_checkpoints(self, placements: list[Placement],
                            breakage: Breakage) -> dict[str, dict[str, int]]:
@@ -679,12 +694,12 @@ class Coordinator:
         used = {p.worker_id for p in self.pipeline if p.worker_id in alive}
         new = []
         for p in self.pipeline:
-            if usable(p.worker_id):
-                new.append(Placement(p.worker_id, p.layers, alive[p.worker_id].incarnation))
+            if usable(p.worker_id) and alive[p.worker_id].incarnation == p.incarnation:
+                new.append(p)              # survives with its KV cache
                 continue
             spare = self._pick_spare(p, alive, used, breakage)
             if spare is None:
-                if p.worker_id in alive:   # a suspect, but nobody can replace it: try again
+                if p.worker_id in alive:   # suspect or restarted, nobody better: try it
                     new.append(Placement(p.worker_id, p.layers, alive[p.worker_id].incarnation))
                     continue
                 if not breakage.waiting_logged:
@@ -696,7 +711,8 @@ class Coordinator:
             used.add(spare)
             new.append(Placement(spare, p.layers, alive[spare].incarnation))
 
-        target = self._pick_target(new, alive)
+        replaced = {p.worker_id for p in self.pipeline} - {p.worker_id for p in new}
+        target = self._pick_target(new, alive, exclude=replaced)
         with self._lock:
             breakage.changed = False
         keep = self._restore_points(new, breakage)
@@ -711,6 +727,8 @@ class Coordinator:
         ok, bad, kv_refused, target_ok = self._install(new, epoch, keep, restore, target)
         if not ok:
             learned = kv_refused and not breakage.full_replay
+            if kv_refused:
+                self.stats["kv_fallbacks"] += 1
             breakage.full_replay |= kv_refused
             incumbents = {p.worker_id for p in self.pipeline}
             for wid in bad:
@@ -733,6 +751,9 @@ class Coordinator:
         now = self.membership.now()
         breakage.install_s += now - started
         self._log_installed(epoch)
+        for p in self.pipeline:
+            if p.worker_id in replaced:
+                self._retired[p.worker_id] = p.incarnation   # the one that served, not a restart
         with self._lock:
             self.pipeline = new
             self.target = target if target_ok else None

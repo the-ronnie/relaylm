@@ -32,6 +32,7 @@ is dropped.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import threading
 import time
@@ -53,6 +54,9 @@ log = logging.getLogger("stage")
 SEND_TIMEOUT_S = 10.0
 CHECKPOINT_TIMEOUT_S = 10.0
 CHECKPOINT_BACKOFF_S = 1.0      # after a failed checkpoint send, skip checkpoints this long
+# Extra time per micro-batch, to slow a tiny model down to real-model speed in dry runs
+# and demos. Never set in experiments.
+STAGE_DELAY_S = float(os.environ.get("RELAYLM_STAGE_DELAY_MS", "0")) / 1000
 
 Loader = Callable[[int, int], StageModel]   # (layer_start, layer_end) -> model
 
@@ -380,6 +384,8 @@ class StageRuntime:
                 self.stats["errors"] += 1
                 log.exception("batch %d failed", item.batch_id)
                 continue
+            if STAGE_DELAY_S:
+                time.sleep(STAGE_DELAY_S)
             self.stats["batches"] += 1
             self.stats["tokens"] += sum(s.num_tokens for s in slots)
             self.stats["compute_s"] += time.perf_counter() - start

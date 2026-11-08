@@ -28,7 +28,8 @@ once and in order.
 
 A restore point L is a step boundary: after step n a request's KV holds prompt + n
 positions, so L = prompt + n means step n + 1 comes next. L can be at most
-prompt + generated - 1, because step n + 1 is fed generated token n.
+prompt + generated - 1, because step n + 1 is fed generated token n, and at most what
+every stage has applied (kv_done: after a replay starts, stages are behind).
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ class Request:
     max_new_tokens: int
     generated: list[int] = field(default_factory=list)
     durable: int = 0                  # tokens clients may see (logged, if there is a log)
+    kv_done: int = 0                  # KV positions every stage of the pipeline has applied
     # Next step to compute. Equal to len(generated) except while replaying after a
     # recovery, when it counts back up from the restore point.
     cursor: int = 0
@@ -190,11 +192,16 @@ class Scheduler:
             self._busy = [None] * self.settings.microbatches
             self._cv.notify_all()
 
-    def running_lengths(self) -> dict[str, tuple[int, int]]:
-        """Running requests -> (prompt tokens, generated tokens), to pick restore points."""
+    def restore_bounds(self) -> dict[str, tuple[int, int]]:
+        """Running requests -> (prompt tokens, latest possible restore point): the KV a
+        surviving stage is sure to hold, and that a next step can continue from."""
         with self._cv:
-            return {r.id: (len(r.prompt_ids), len(r.generated))
-                    for r in self._requests.values() if r.state is State.RUNNING}
+            out = {}
+            for r in self._requests.values():
+                if r.state is State.RUNNING:
+                    p, g = len(r.prompt_ids), len(r.generated)
+                    out[r.id] = (p, min(p + g - 1, r.kv_done) if g else 0)
+            return out
 
     def resume(self, epoch: int, restore: dict[str, int] | None = None) -> Replay:
         """Start scheduling under a new epoch. `restore` maps running requests to the KV
@@ -229,6 +236,7 @@ class Scheduler:
                 replay.tokens += n - first
                 replay.kept += kv
                 r.cursor, r.prefill_replay, r.prefill_from = first, False, kv
+                r.kv_done = kv
                 if first < n:
                     replay.pending.add(r.id)
                     if self.settings.replay == "prefill":
@@ -303,6 +311,8 @@ class Scheduler:
                         range(self.settings.microbatches), key=lambda g: len(self._groups[g]))
                     self._groups[r.group].append(r.id)
                     r.cursor = len(r.generated)
+                    # Every logged token was computed by every stage then.
+                    r.kv_done = len(r.prompt_ids) + len(r.generated) - 1
                 else:
                     self._waiting.append(r)     # nothing computed that is worth keeping
             self._cv.notify_all()
@@ -384,6 +394,7 @@ class Scheduler:
                     continue
                 answered.add(r.id)
                 r.cursor += 1
+                r.kv_done = len(r.prompt_ids) + t.step     # what step t.step leaves behind
                 if t.step < len(r.generated):     # replay: the client already has this one
                     self._replayed(r, t.step, t.token_id, now)
                     if r.cancelled:

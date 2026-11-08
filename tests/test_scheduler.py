@@ -261,7 +261,7 @@ def test_resume_from_a_restore_point_replays_only_the_rest(stop_after):
     r = Request("a", [5, 6], max_new_tokens=10)
     s.submit(r)
     generate_steps(s, pipe, r, [9, 8, 7, 6, 5])             # 5 tokens; step 5 in flight
-    assert s.running_lengths() == {"a": (2, 5)}
+    assert s.restore_bounds() == {"a": (2, 6)}              # prompt + 5 - 1
     s.pause()
     replay = s.resume(2, {"a": 4})                          # KV of prompt + 2 steps kept
     assert (replay.tokens, replay.kept) == (2, 4)           # steps 3 and 4 recomputed
@@ -275,6 +275,21 @@ def test_resume_from_a_restore_point_replays_only_the_rest(stop_after):
     b = pipe.wait_batches(9)[8]
     assert slots_of(b) == [(5, 1, 6)] and tokens_of(b) == [5]   # back where it was
     assert [e.token_id for e in events(r)] == [9, 8, 7, 6, 5]   # nothing sent twice
+
+
+def test_restore_bound_follows_what_stages_applied_during_a_replay(stop_after):
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=10)
+    s.submit(r)
+    generate_steps(s, pipe, r, [9, 8, 7, 6])               # 4 tokens
+    s.pause()
+    s.resume(2, {"a": 3})                                   # replay steps 2 and 3
+    assert s.restore_bounds() == {"a": (2, 3)}              # stages hold 3, not 2 + 4 - 1
+    answer(s, pipe.wait_batches(6)[5], {"a": 7})            # step 2 replayed
+    assert s.restore_bounds() == {"a": (2, 4)}
+    answer(s, pipe.wait_batches(7)[6], {"a": 6})            # step 3: caught up
+    assert s.restore_bounds() == {"a": (2, 5)}
 
 
 def test_latest_possible_restore_point_needs_no_replay(stop_after):

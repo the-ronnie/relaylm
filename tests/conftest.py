@@ -47,27 +47,7 @@ def make_config(model, **kw) -> cfg.ClusterConfig:
 
 
 def to_toml(data: dict) -> str:
-    def val(v):
-        if isinstance(v, str):
-            return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        if isinstance(v, bool):
-            return "true" if v else "false"
-        if isinstance(v, list):
-            return "[" + ", ".join(val(x) for x in v) + "]"
-        return str(v)
-
-    out = []
-    for section in ("model", "timing", "scheduler", "recovery", "coordinator", "proxy"):
-        if section not in data:
-            continue
-        out.append(f"[{section}]")
-        out += [f"{k} = {val(v)}" for k, v in data[section].items()]
-        out.append("")
-    for w in data["workers"]:
-        out.append("[[workers]]")
-        out += [f"{k} = {val(v)}" for k, v in w.items()]
-        out.append("")
-    return "\n".join(out)
+    return cfg.to_toml(data)
 
 
 @pytest.fixture(scope="session")

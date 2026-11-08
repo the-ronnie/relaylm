@@ -314,7 +314,7 @@ class RecoveryEvent(_message.Message):
     def __init__(self, epoch: _Optional[int] = ..., reason: _Optional[str] = ..., replaced: _Optional[_Iterable[str]] = ..., detect_s: _Optional[float] = ..., reconfigure_s: _Optional[float] = ..., wait_s: _Optional[float] = ..., catch_up_s: _Optional[float] = ..., caught_up: bool = ..., replayed_requests: _Optional[int] = ..., replayed_tokens: _Optional[int] = ..., replay_mismatches: _Optional[int] = ..., strategy: _Optional[str] = ..., kept_tokens: _Optional[int] = ..., checkpoint_query_s: _Optional[float] = ..., planned: bool = ...) -> None: ...
 
 class StatusReply(_message.Message):
-    __slots__ = ("epoch", "workers", "pipeline", "recoveries", "counters", "standby", "strategy", "run_id")
+    __slots__ = ("epoch", "workers", "pipeline", "recoveries", "counters", "standby", "strategy", "run_id", "recovering")
     class CountersEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -330,6 +330,7 @@ class StatusReply(_message.Message):
     STANDBY_FIELD_NUMBER: _ClassVar[int]
     STRATEGY_FIELD_NUMBER: _ClassVar[int]
     RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    RECOVERING_FIELD_NUMBER: _ClassVar[int]
     epoch: int
     workers: _containers.RepeatedCompositeFieldContainer[WorkerStatus]
     pipeline: _containers.RepeatedScalarFieldContainer[str]
@@ -338,4 +339,5 @@ class StatusReply(_message.Message):
     standby: str
     strategy: str
     run_id: str
-    def __init__(self, epoch: _Optional[int] = ..., workers: _Optional[_Iterable[_Union[WorkerStatus, _Mapping]]] = ..., pipeline: _Optional[_Iterable[str]] = ..., recoveries: _Optional[_Iterable[_Union[RecoveryEvent, _Mapping]]] = ..., counters: _Optional[_Mapping[str, int]] = ..., standby: _Optional[str] = ..., strategy: _Optional[str] = ..., run_id: _Optional[str] = ...) -> None: ...
+    recovering: bool
+    def __init__(self, epoch: _Optional[int] = ..., workers: _Optional[_Iterable[_Union[WorkerStatus, _Mapping]]] = ..., pipeline: _Optional[_Iterable[str]] = ..., recoveries: _Optional[_Iterable[_Union[RecoveryEvent, _Mapping]]] = ..., counters: _Optional[_Mapping[str, int]] = ..., standby: _Optional[str] = ..., strategy: _Optional[str] = ..., run_id: _Optional[str] = ..., recovering: bool = ...) -> None: ...

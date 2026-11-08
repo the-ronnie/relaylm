@@ -243,6 +243,31 @@ def checkpoint_root(config: ClusterConfig) -> Path:
     return Path(path)
 
 
+def to_toml(data: dict) -> str:
+    """Write a config dict (as tomllib reads it) back as TOML: tables, then [[workers]]."""
+    def val(v):
+        if isinstance(v, str):
+            return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (list, tuple)):
+            return "[" + ", ".join(val(x) for x in v) + "]"
+        return repr(v) if isinstance(v, float) else str(v)
+
+    out = []
+    for section, table in data.items():
+        if section == "workers":
+            continue
+        out.append(f"[{section}]")
+        out += [f"{k} = {val(v)}" for k, v in table.items()]
+        out.append("")
+    for w in data.get("workers", []):
+        out.append("[[workers]]")
+        out += [f"{k} = {val(v)}" for k, v in w.items()]
+        out.append("")
+    return "\n".join(out)
+
+
 def load(path: str | Path) -> ClusterConfig:
     path = Path(path)
     with path.open("rb") as f:

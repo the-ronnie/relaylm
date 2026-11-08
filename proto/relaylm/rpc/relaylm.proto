@@ -241,6 +241,7 @@ message StatusReply {
   string standby = 6;                // worker keeping KV checkpoints (strategy C), if any
   string strategy = 7;
   string run_id = 8;
+  bool recovering = 9;               // a new epoch is being installed
 }
 
 // ---------------------------------------------------------------- services

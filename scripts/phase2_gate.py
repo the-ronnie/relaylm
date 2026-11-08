@@ -71,7 +71,9 @@ def recovery_dict(r) -> dict:
             "reconfigure_s": round(r.reconfigure_s, 3),
             "catch_up_s": round(r.catch_up_s, 3), "caught_up": r.caught_up,
             "replayed_requests": r.replayed_requests, "replayed_tokens": r.replayed_tokens,
-            "replay_mismatches": r.replay_mismatches}
+            "replay_mismatches": r.replay_mismatches, "strategy": r.strategy,
+            "kept_tokens": r.kept_tokens, "checkpoint_query_s": round(r.checkpoint_query_s, 3),
+            "planned": r.planned}
 
 
 class Stream:
@@ -111,7 +113,7 @@ class Stream:
 
 def run_streams(streams: list[Stream]) -> list[Stream]:
     with ThreadPoolExecutor(len(streams)) as pool:
-        return list(pool.map(Stream.run, streams))
+        return list(pool.map(lambda s: s.run(), streams))
 
 
 def match(golden: dict, streams: list[Stream]) -> dict:

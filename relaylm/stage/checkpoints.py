@@ -174,7 +174,10 @@ class DiskStore:
         for path in run_dir.iterdir():
             name = path.name
             if name.startswith(prefix) and name.endswith(".kv"):
-                n = path.stat().st_size // rec
+                try:
+                    n = path.stat().st_size // rec
+                except FileNotFoundError:       # released meanwhile
+                    continue
                 if n:
                     out[bytes.fromhex(name[len(prefix):-3]).decode()] = n
         return out
@@ -184,9 +187,14 @@ class DiskStore:
 
         path = self._path(run_id, layers, request_id)
         rec = self._record_bytes(layers)
-        if not path.exists() or path.stat().st_size // rec < n:
+        try:
+            if path.stat().st_size // rec < n:
+                return None
+            flat = np.fromfile(path, dtype=np.float32, count=n * rec // 4)
+        except FileNotFoundError:
             return None
-        flat = np.fromfile(path, dtype=np.float32, count=n * rec // 4)
+        if flat.size < n * rec // 4:
+            return None
         return torch.from_numpy(flat).reshape(
             n, layers[1] - layers[0], 2, self.kv_heads, self.head_dim)
 

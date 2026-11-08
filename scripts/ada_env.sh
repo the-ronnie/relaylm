@@ -9,6 +9,10 @@ export PIP_NO_CACHE_DIR=1
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
   export HF_HOME="/scratch/$USER/hf_cache"
   export RELAYLM_PORT_BASE=$((20000 + SLURM_JOB_ID % 20000))
+  # Strategy B checkpoints and the coordinator's log go on node-local disk: home is NFS,
+  # where fsync is slow and "local disk" would not mean local.
+  export RELAYLM_CHECKPOINT_DIR="/scratch/$USER/relaylm-ckpt/$SLURM_JOB_ID"
+  export RELAYLM_WAL_DIR="/scratch/$USER/relaylm-wal/$SLURM_JOB_ID"
 else
   export HF_HOME="/share1/$USER/hf_cache"
 fi

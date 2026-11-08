@@ -27,6 +27,12 @@ def standby_is(c, worker_id, timeout=10):
     return wait_for(lambda: c.status().standby == worker_id, timeout=timeout)
 
 
+def no_fallback(c):
+    """No stage lacked the KV it was asked to keep (the coordinator would then replay
+    everything: correct, but not the strategy being tested)."""
+    assert c.status().counters["kv_fallbacks"] == 0
+
+
 def test_strategy_c_promotes_the_standby_with_its_checkpoints(make_cluster, reference):
     c = make_cluster(strategy="C", interval=K)
     assert standby_is(c, "standby")
@@ -45,6 +51,7 @@ def test_strategy_c_promotes_the_standby_with_its_checkpoints(make_cluster, refe
     assert status.standby == ""                           # nobody left to be the standby
     promoted = c.workers["standby"].runtime
     assert promoted.stats["restored_tokens"] == rec.kept_tokens
+    no_fallback(c)
 
 
 def test_restarted_stage_becomes_the_new_standby_and_takes_the_next_failure(make_cluster,
@@ -68,6 +75,7 @@ def test_restarted_stage_becomes_the_new_standby_and_takes_the_next_failure(make
     assert list(rec.replaced) == ["stage2->stage1"]       # it loads the layers it needs
     assert list(status.pipeline) == ["stage0", "standby", "stage1"]
     assert rec.kept_tokens >= len(prompt) + 8 and rec.replay_mismatches == 0
+    no_fallback(c)
 
 
 def test_new_standby_is_armed_without_recomputing_kv(make_cluster, reference):
@@ -85,6 +93,7 @@ def test_new_standby_is_armed_without_recomputing_kv(make_cluster, reference):
     assert rec.reason == "new standby standby"
     # Only the micro-batch in flight is recomputed, never a replay of sent tokens.
     assert rec.replayed_tokens == 0 and rec.replay_mismatches == 0
+    no_fallback(c)
 
 
 def test_strategy_c_with_concurrent_requests(make_cluster, reference):
@@ -95,6 +104,7 @@ def test_strategy_c_with_concurrent_requests(make_cluster, reference):
     rec = c.status().recoveries[-1]
     assert list(rec.replaced) == ["stage0->standby"] and rec.replay_mismatches == 0
     assert rec.kept_tokens > 0
+    no_fallback(c)
 
 
 @pytest.mark.parametrize("restart_after", [0.1, 1.5], ids=["before-lease", "after-lease"])
@@ -119,6 +129,7 @@ def test_strategy_b_restarts_the_stage_from_its_disk_checkpoints(make_cluster, r
     assert rec.replay_mismatches == 0
     assert c.workers["stage1"].runtime.stats["restored_tokens"] == rec.kept_tokens
     assert c.workers["standby"].runtime.model is None      # never used
+    no_fallback(c)
 
 
 def test_strategy_b_with_concurrent_requests(make_cluster, reference):
@@ -133,3 +144,4 @@ def test_strategy_b_with_concurrent_requests(make_cluster, reference):
         assert g.token_ids == reference[tuple(p)]
     rec = c.status().recoveries[-1]
     assert rec.kept_tokens > 0 and rec.replay_mismatches == 0
+    no_fallback(c)
