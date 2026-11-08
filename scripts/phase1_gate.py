@@ -156,7 +156,10 @@ def main() -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{result['host'].split('.')[0]}_{device_tag_from_name(result['gpu'])}.json"
+    name = f"{result['host'].split('.')[0]}_{device_tag_from_name(result['gpu'])}"
+    if "0.5B" not in config.model.name:     # the Phase 1 files of Qwen2.5-0.5B keep their names
+        name += "_" + config.model.name.split("/")[-1].lower()
+    path = out / f"{name}.json"
     path.write_text(json.dumps(result, indent=2) + "\n")
     print(f"\nthroughput with {config.microbatches} micro-batches vs 1: {speedup:.2f}x")
     print(f"results: {path}")
