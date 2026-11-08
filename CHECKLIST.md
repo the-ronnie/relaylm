@@ -55,7 +55,7 @@ Findings:
 - [x] Strategy B, KV checkpoint to local SSD, restart on same GPU, short replay — DiskStore in `relaylm/stage/checkpoints.py`; the coordinator waits for the restarted stage (`recovery.restart_wait_s`)
 - [x] Write-ahead log with group commit; coordinator restart; client resume from step — `relaylm/coordinator/wal.py`, `Coordinator._load`, `generate(resume=True)`; `tests/test_wal.py`, `tests/test_restart.py`
 - [x] Delay/drop proxy and coordinator step retries — `relaylm/proxy.py`, `timing.retry_after_s`, stages recompute a repeated micro-batch (`StageRuntime._prepare_repeat`); `tests/test_proxy.py`
-- [ ] Move to Qwen2.5-1.5B and re-check golden outputs — `configs/qwen1.5b.toml`; golden jobs running on Ada
+- [x] Move to Qwen2.5-1.5B and re-check golden outputs — `configs/qwen1.5b.toml` (layers 10/9/9); golden outputs identical on GTX 1080 Ti and RTX 2080 Ti (20/20, `golden/Qwen--Qwen2.5-1.5B/`); Phase 1 gate on 1.5B passed on RTX 2080 Ti (own loop 20/20, pipeline 20/20 one at a time and batched, 2.42× with 3 micro-batches)
 
 **Gate: feature freeze Nov 21.** All three strategies run on one node (3 stages plus standby) under the fault scripts.
 
@@ -67,11 +67,11 @@ Findings:
 - [ ] E4 throughput and latency vs single process, static batching, one-at-a-time
 - [ ] E5 network cost (one vs two nodes, fp32 vs fp16)
 - [ ] E6 cost-model placement vs equal split (tier 3 only)
-- [ ] Scripts write CSV; plots generated from CSV only
+- [ ] Scripts write CSV; plots generated from CSV only — `scripts/experiments.py` (e1–e5) writes `results/experiments/<exp>/*.csv`, `scripts/plots.py` makes the figures and `summary.md` from them
 
 ## Phase 5: report and demo (Nov 27–29)
 
-- [ ] Live demo script, kill a stage while the client stream continues
+- [ ] Live demo script, kill a stage while the client stream continues — `scripts/demo.py` (kills a stage and the coordinator mid-stream, then checks the output against a fault-free run)
 - [ ] Report covering design, guarantees, failure model, results and limitations
 - [ ] README with local and SLURM one-command launch
 
