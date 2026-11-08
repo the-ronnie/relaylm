@@ -333,7 +333,10 @@ def e2(args) -> None:
                     streams = [Stream(s.stub, r, args.max_new, trigger if i == 0 else None)
                                for i, r in enumerate(ids)]
                     run_streams(streams)
-                    rec = s.recovery_after(before)
+                    # No kill if the first request ended (end of sequence) before fail_at.
+                    rec = s.recovery_after(before) if fired else None
+                    if not fired:
+                        s.dead.discard((victim, incarnation(s.status(), victim)))
                     exact = sum(st.tokens == r.tokens for st, r in zip(streams, ref))
                     out.add({"kind": "fault", "config": spec, "strategy": strategy,
                              "k": s.config.recovery.checkpoint_interval if strategy != "A" else "", "context": length,
@@ -341,7 +344,11 @@ def e2(args) -> None:
                              "tokens": "", "throughput_tok_s": "", "checkpoint_mb": "",
                              "exact_requests": exact,
                              "client_max_gap_s": max(st.max_gap_s for st in streams),
-                             **recovery_cols(rec)})
+                             "killed": bool(fired), **recovery_cols(rec)})
+                    if not fired:
+                        print(f"e2 {spec} L{length} fail@{fail_at}: no kill, the first request "
+                              f"ended after {len(streams[0].tokens)} tokens", flush=True)
+                        continue
                     print(f"e2 {spec} L{length} fail@{fail_at}: kill {victim}, stall "
                           f"{max(st.max_gap_s for st in streams):.2f}s, kept "
                           f"{rec.kept_tokens if rec else '?'}, replayed "
