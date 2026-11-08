@@ -40,7 +40,7 @@ from relaylm import config as cfg  # noqa: E402
 from relaylm.client import generate, stub_for  # noqa: E402
 from relaylm.faults import FaultPlan  # noqa: E402
 from relaylm.gpu import device_tag_from_name, first_gpu_name  # noqa: E402
-from relaylm.launch import Cluster, query_status  # noqa: E402
+from relaylm.launch import Cluster, query_status, standby_ready  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from phase1_gate import golden_path, load_golden  # noqa: E402
@@ -94,7 +94,7 @@ class StrategyRun:
         ok = len(s.workers) == n and not s.recovering and all(
             w.state == "alive" and (w.worker_id, w.incarnation) not in self.dead
             for w in s.workers)
-        return ok and (self.strategy != "C" or bool(s.standby))
+        return ok and standby_ready(s, self.cluster.config)
 
     def wait_settled(self, timeout_s=300) -> None:
         """Every worker back as a live incarnation, nothing being reconfigured (twice,

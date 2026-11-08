@@ -49,3 +49,28 @@ def test_gpu_index_picks_from_visible_devices():
     w = WorkerConfig(id="s", role="stage", host="h", port=1, gpu=2, layers=(0, 1))
     assert launch.gpu_env(w, {"CUDA_VISIBLE_DEVICES": "4,5,6,7"})["CUDA_VISIBLE_DEVICES"] == "6"
     assert launch.gpu_env(w, {})["CUDA_VISIBLE_DEVICES"] == "2"
+
+
+class FakeProc:
+    def __init__(self, code=None):
+        self.returncode = code
+
+    def poll(self):
+        return self.returncode
+
+
+def test_fenced_worker_is_not_a_startup_crash_when_supervised(tmp_path, tiny_ckpt):
+    """Heavy heartbeat loss can get a worker fenced before the pipeline is ready. It exits
+    with EXIT_FENCED and the supervisor restarts it, so wait_ready must keep waiting."""
+    config = tmp_path / "cluster.toml"
+    config.write_text(to_toml(config_dict(tiny_ckpt)))
+    c = launch.Cluster(config, log_dir=tmp_path / "logs", restart=True)
+    c.procs = {"stage0": FakeProc(), "stage1": FakeProc(launch.cfg.EXIT_FENCED)}
+    assert c._crashed(0) == ["stage1"]                 # no supervisor yet: it stays down
+    c._supervisor = object()
+    assert c._crashed(0) == []
+    c.restarts.append(("stage1", launch.cfg.EXIT_FENCED))
+    assert c._crashed(0) == []
+    c.restarts.append(("stage0", 1))                   # a crash the supervisor already restarted
+    assert c._crashed(0) == ["stage0"]
+    assert c._crashed(2) == []

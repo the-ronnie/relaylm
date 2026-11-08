@@ -55,6 +55,10 @@ log = logging.getLogger("stage")
 
 SEND_TIMEOUT_S = 10.0
 CHECKPOINT_TIMEOUT_S = 10.0
+# Pieces waiting for the standby go in calls of at most this many bytes (a single larger
+# piece, such as a long prompt's KV, goes alone): one prefill of 4096 tokens is 84 MB of
+# KV for 10 layers of Qwen2.5-1.5B, and merging several would make one huge message.
+CHECKPOINT_MESSAGE_BYTES = 32 * 1024 * 1024
 CHECKPOINT_BACKOFF_S = 1.0      # after a failed checkpoint send, skip checkpoints this long
 # Extra time per micro-batch, to slow a tiny model down to real-model speed in dry runs
 # and demos. Never set in experiments.
@@ -519,6 +523,23 @@ class StageRuntime:
                 self.stats["checkpoint_bytes"] += 2 * keys.numel() * keys.element_size()
 
     def _send_checkpoints(self, plan: CheckpointPlan, pieces) -> None:
+        """Send pieces in order, in calls of bounded size. After a failed or refused
+        call the rest is not sent; every request resends from what the standby holds."""
+        group, size = [], 0
+        for i, piece in enumerate(pieces):
+            n = 2 * piece[4].numel() * piece[4].element_size()
+            if group and size + n > CHECKPOINT_MESSAGE_BYTES:
+                if not self._send_checkpoint_call(plan, group):
+                    for rid, _, start, *_ in pieces[i:]:
+                        self._go_back(rid, start)
+                    return
+                group, size = [], 0
+            group.append(piece)
+            size += n
+        if group:
+            self._send_checkpoint_call(plan, group)
+
+    def _send_checkpoint_call(self, plan: CheckpointPlan, pieces) -> bool:
         msg = pb.CheckpointBatch(epoch=plan.epoch, from_worker=self.worker_id,
                                  run_id=plan.run_id)
         nbytes = 0
@@ -542,7 +563,7 @@ class StageRuntime:
             # A new channel next time: the old one may be backing off from a dead peer.
             self._ckpt_channels.pop(plan.target).close()
             log.warning("checkpoint to %s failed: %s", plan.target, e.code().name)
-            return
+            return False
         held = {h.request_id: h.kv_length for h in reply.held}
         for rid, _, start, end, *_ in pieces:
             if held.get(rid, 0) < end:
@@ -550,9 +571,10 @@ class StageRuntime:
         if reply.accepted:
             self.stats["checkpoints_sent"] += len(pieces)
             self.stats["checkpoint_bytes"] += nbytes
-        else:
-            self.stats["checkpoint_failures"] += 1
-            self._ckpt_paused_until = time.monotonic() + CHECKPOINT_BACKOFF_S
+            return True
+        self.stats["checkpoint_failures"] += 1
+        self._ckpt_paused_until = time.monotonic() + CHECKPOINT_BACKOFF_S
+        return False
 
     def _stub(self, address: str, kind, epoch: int):
         if epoch > self._channels_epoch:

@@ -246,3 +246,27 @@ def test_release_drops_checkpoints(make_runtime, loader, tmp_path):
     rt.ram.put((4, 6), "a", 0, to_records(torch.zeros(2, 2, 1, 8), torch.zeros(2, 2, 1, 8)))
     rt.release(pb.ReleaseRequest(epoch=1, request_ids=["a"]))
     assert wait_until(lambda: disk.list((0, 2), "r1") == {} and rt.ram.list((4, 6)) == {})
+
+
+def test_checkpoints_go_to_the_standby_in_bounded_calls(make_runtime, loader, monkeypatch):
+    from relaylm.stage import runtime
+    rt = make_runtime(loader(0, 2))
+    small, big = torch.zeros(2, 2, 4, 8), torch.zeros(2, 2, 16, 8)    # 1 KB and 4 KB a piece
+    pieces = [(f"r{i}", 1, 0, 4, small, small) for i in range(4)]
+    pieces.insert(2, ("long", 0, 0, 16, big, big))
+    monkeypatch.setattr(runtime, "CHECKPOINT_MESSAGE_BYTES", 2048)
+    calls = []
+
+    def call(ok):
+        return lambda plan, group: calls.append([p[0] for p in group]) or ok
+
+    monkeypatch.setattr(rt, "_send_checkpoint_call", call(True))
+    rt._send_checkpoints(None, pieces)
+    assert calls == [["r0", "r1"], ["long"], ["r2", "r3"]]   # in order; a big piece alone
+
+    # After a failed call nothing more is sent, and the rest resend from their start.
+    calls.clear()
+    monkeypatch.setattr(rt, "_send_checkpoint_call", call(False))
+    rt._send_checkpoints(None, pieces)
+    assert calls == [["r0", "r1"]]
+    assert {r: rt._resend.get(r) for r in ("long", "r2", "r3")} == {"long": 0, "r2": 0, "r3": 0}

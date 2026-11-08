@@ -12,6 +12,10 @@ ROLES = ("stage", "standby")
 REPLAY_MODES = ("exact", "prefill")
 STRATEGIES = ("A", "B", "C")
 
+# Exit code of a worker whose incarnation the coordinator declared failed. The launcher
+# restarts it; it is not a crash.
+EXIT_FENCED = 3
+
 
 class ConfigError(ValueError):
     pass

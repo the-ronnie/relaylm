@@ -282,11 +282,13 @@ def e3(rows, out) -> str:
              for r in sorted(drops, key=lambda r: (num(r["drop"]), num(r["delay_ms"])))])
     hb = [r for r in rows if r["test"] == "heartbeat-drop"]
     if hb:
-        text += table("E3c: lost heartbeats", [
-            "heartbeats dropped", "false failure declarations", "requests", "exact",
-            "client errors"],
-            [[num(r["drop"]), r["false_failures"], r["requests"], r["exact_requests"],
-              r["client_errors"]] for r in sorted(hb, key=lambda r: num(r["drop"]))])
+        text += table("E3c: lost heartbeats (each declared worker exits and is restarted)", [
+            "heartbeats dropped", "false failure declarations", "of which recoveries",
+            "exact", "client errors", "tok/s", "longest client gap s"],
+            [[num(r["drop"]), r["false_failures"], r["recovered"],
+              f"{r['exact_requests']}/{r['requests']}" if r["requests"] != "0"
+              else "cluster never fully up", r["client_errors"], num(r["throughput_tok_s"]),
+              num(r["client_max_gap_s"])] for r in sorted(hb, key=lambda r: num(r["drop"]))])
     return text
 
 

@@ -35,7 +35,7 @@ from relaylm.stage.runtime import StageRuntime
 
 log = logging.getLogger("stage")
 
-EXIT_FENCED = 3
+EXIT_FENCED = cfg.EXIT_FENCED
 
 
 class StageService(pb_grpc.StageServicer):

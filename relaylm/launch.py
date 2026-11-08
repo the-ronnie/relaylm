@@ -72,6 +72,22 @@ def query_status(address: str, timeout_s: float = 5.0) -> pb.StatusReply:
                 time.sleep(0.2)
 
 
+def standby_ready(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
+    """Strategy C only: a standby is armed and, if standbys preload, holds every layer.
+
+    A worker armed as the new standby after a promotion loads all layers in the
+    background (seconds); promoting it before that waits for the load to finish.
+    """
+    if config.recovery.strategy != "C":
+        return True
+    if not status.standby:
+        return False
+    if not config.recovery.standby_preload:
+        return True
+    return any(w.worker_id == status.standby and w.stats.get("preloaded", 0) >= 1
+               for w in status.workers)
+
+
 def print_status(status: pb.StatusReply, config: cfg.ClusterConfig) -> bool:
     seen = {w.worker_id: w for w in status.workers}
     print(f"\nepoch {status.epoch}" + (f", pipeline {' -> '.join(status.pipeline)}"
@@ -200,6 +216,17 @@ class Cluster:
     def exited(self) -> list[str]:
         return [n for n, p in self.procs.items() if p.poll() is not None]
 
+    def _crashed(self, restarts_before: int) -> list[str]:
+        """Processes that crashed since restarts_before. With the supervisor running, a
+        worker that exits because it was declared failed (heartbeats lost while starting,
+        say) is restarted like after any false suspicion, so it doesn't count."""
+        supervised = self._supervisor is not None
+        fenced = lambda code: supervised and code == cfg.EXIT_FENCED  # noqa: E731
+        names = {n for n, p in self.procs.items()
+                 if p.poll() is not None and not fenced(p.returncode)}
+        names |= {n for n, code in self.restarts[restarts_before:] if not fenced(code)}
+        return sorted(names)
+
     def is_ready(self) -> bool:
         try:
             status = query_status(self.address, timeout_s=0.5)
@@ -209,13 +236,13 @@ class Cluster:
         if status.epoch < 1 or not all(w.id in alive for w in self.config.workers):
             return False
         # Strategy C: wait until the standby is armed, so runs start in a steady state.
-        return self.config.recovery.strategy != "C" or bool(status.standby)
+        return standby_ready(status, self.config)
 
     def wait_ready(self, timeout_s: float = 300, stop=lambda: False) -> tuple[bool, list[str]]:
         """Returns (ready, crashed process names)."""
-        start = time.monotonic()
+        start, restarts = time.monotonic(), len(self.restarts)
         while not stop() and time.monotonic() - start < timeout_s:
-            crashed = self.exited()
+            crashed = self._crashed(restarts)
             if crashed:
                 return False, crashed
             if self.is_ready():

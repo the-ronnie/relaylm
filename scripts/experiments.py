@@ -45,7 +45,7 @@ from relaylm.client import stub_for  # noqa: E402
 from relaylm.correctness import compare, summarize as match_summary  # noqa: E402
 from relaylm.faults import FaultPlan  # noqa: E402
 from relaylm.gpu import device_tag_from_name, first_gpu_name  # noqa: E402
-from relaylm.launch import Cluster  # noqa: E402
+from relaylm.launch import Cluster, standby_ready  # noqa: E402
 from relaylm.model.spec import ModelSpec, resolve_model_dir  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -114,12 +114,20 @@ def derive(base: Path, name: str, stages: int | None = None, **sections) -> Path
     return path
 
 
+class NotReady(SystemExit):
+    def __init__(self, message: str, fenced: list):
+        super().__init__(message)
+        self.fenced = fenced
+
+
 class Session:
     """A cluster for one configuration, with the helpers every experiment needs."""
 
     def __init__(self, config: Path, name: str, strategy: str | None = None,
-                 interval: int | None = None, restart: bool = True):
+                 interval: int | None = None, restart: bool = True,
+                 ready_timeout_s: float = 900):
         self.name = name
+        self.ready_timeout_s = ready_timeout_s
         self.cluster = Cluster(config, log_dir=f"logs/experiments/{STAMP}/{name}", quiet=True,
                                restart=restart, strategy=strategy,
                                checkpoint_interval=interval)
@@ -127,11 +135,11 @@ class Session:
 
     def __enter__(self) -> "Session":
         self.cluster.start()
-        ready, crashed = self.cluster.wait_ready(900)
+        ready, crashed = self.cluster.wait_ready(self.ready_timeout_s)
         if not ready:
             self.cluster.stop()
-            raise SystemExit(f"{self.name}: not ready (crashed {crashed}); "
-                             f"see {self.cluster.log_dir}")
+            raise NotReady(f"{self.name}: not ready (crashed {crashed}); "
+                           f"see {self.cluster.log_dir}", self.fenced())
         self.stub = stub_for(self.cluster.address)
         self.config = self.cluster.config
         return self
@@ -142,12 +150,16 @@ class Session:
     def status(self):
         return status_of(self.cluster)
 
+    def fenced(self) -> list[str]:
+        """Workers that exited because the coordinator declared them failed."""
+        return [n for n, code in self.cluster.restarts if code == cfg.EXIT_FENCED]
+
     def settled(self) -> bool:
         s = self.status()
         ok = len(s.workers) == len(self.config.workers) and not s.recovering and all(
             w.state == "alive" and (w.worker_id, w.incarnation) not in self.dead
             for w in s.workers)
-        return ok and (self.config.recovery.strategy != "C" or bool(s.standby))
+        return ok and standby_ready(s, self.config)
 
     def settle(self, timeout_s: float = 300) -> None:
         def quiet():
@@ -339,13 +351,8 @@ def e2(args) -> None:
 
 # ---------------------------------------------------------------------- E3
 
-def e3(args) -> None:
-    out = Csv("e3", args.out)
-    base = Path(args.config)
-    rows, golden, max_new = load_golden(golden_path(cfg.load(base), args.golden))
-    t = cfg.load(base).timing
-
-    # 1. Pauses below and above the lease.
+def e3_pauses(args, out, base, rows, golden, max_new, t) -> None:
+    """E3 part 1: a stage paused (SIGSTOP) for less and more than the lease."""
     with Session(base, "e3-pause", "A") as s:
         row = max(rows, key=lambda r: len(golden[r["id"]]))
         for pause in args.pauses:
@@ -391,6 +398,17 @@ def e3(args) -> None:
                       + f", stall {st.max_gap_s:.2f}s, "
                       f"{'exact' if st.tokens == golden[row['id']] else 'MISMATCH'}", flush=True)
 
+
+def e3(args) -> None:
+    out = Csv("e3", args.out)
+    base = Path(args.config)
+    rows, golden, max_new = load_golden(golden_path(cfg.load(base), args.golden))
+    t = cfg.load(base).timing
+
+    # 1. Pauses below and above the lease.
+    if args.pauses:
+        e3_pauses(args, out, base, rows, golden, max_new, t)
+
     # 2. Delayed and dropped pipeline messages.
     for drop in args.drops:
         for delay in args.delays:
@@ -425,30 +443,56 @@ def e3(args) -> None:
                       f"exact, {status.counters.get('retries', 0)} resent, "
                       f"{tokens / took:.1f} tok/s", flush=True)
 
-    # 3. Lost heartbeats: false failure declarations.
+    # 3. Lost heartbeats: false failure declarations. Every worker the coordinator
+    # declares failed exits and is restarted (nothing is killed here, so each one is a
+    # false suspicion); only those in the pipeline cause a recovery. With heavy loss the
+    # cluster may never have every worker up at once: that is recorded, not fatal.
     for drop in args.heartbeat_drops:
-        conf = derive(base, f"e3-hb{drop}",
+        name = f"e3-hb{drop}"
+        conf = derive(base, name,
                       proxy={"targets": ["coordinator"], "port_offset": 10, "drop": float(drop),
                              "methods": ["Heartbeat"], "seed": 2})
-        with Session(conf, f"e3-hb{drop}", "A") as s:
+        row = {"test": "heartbeat-drop", "pause_s": "", "rep": 0, "drop": drop,
+               "delay_ms": "", "methods": "Heartbeat", "lease_s": t.lease_s,
+               "margin_s": t.safety_margin_s}
+        try:
+            session = Session(conf, name, "A", ready_timeout_s=args.heartbeat_ready_s)
+            s = session.__enter__()
+        except NotReady as e:
+            out.add({**row, "recovered": "", "detect_s": "", "exact_requests": 0,
+                     "requests": 0, "client_errors": 0, "stale_rejected": "", "retries": "",
+                     "duplicates_rejected": "", "repeats": "",
+                     "false_failures": len(e.fenced), "throughput_tok_s": 0.0,
+                     "client_max_gap_s": ""})
+            print(f"e3 heartbeat drop {drop}: never had every worker up within "
+                  f"{args.heartbeat_ready_s:.0f}s ({len(e.fenced)} false failures)", flush=True)
+            continue
+        try:
+            fenced_before = len(s.fenced())
+            recoveries_before = len(s.status().recoveries)
             start = time.perf_counter()
             streams = []
             while time.perf_counter() - start < args.heartbeat_seconds:
                 streams += run_streams([Stream(s.stub, r, max_new) for r in rows[:4]])
+            took = time.perf_counter() - start
             status = s.status()
-            false = [r for r in status.recoveries if "lease expired" in r.reason]
-            ok = sum(st.tokens == golden[st.row["id"]] for st in streams)
-            out.add({"test": "heartbeat-drop", "pause_s": "", "rep": 0, "drop": drop,
-                     "delay_ms": "", "methods": "Heartbeat", "lease_s": t.lease_s,
-                     "margin_s": t.safety_margin_s, "recovered": bool(false), "detect_s": "",
+            false = len(s.fenced()) - fenced_before
+            recoveries = [r for r in list(status.recoveries)[recoveries_before:]
+                          if "lease expired" in r.reason]
+            ok = sum(st.tokens == golden[st.row["id"]] and not st.error for st in streams)
+            tokens = sum(len(st.tokens) for st in streams)
+            out.add({**row, "recovered": len(recoveries), "detect_s": "",
                      "exact_requests": ok, "requests": len(streams),
                      "client_errors": sum(bool(st.error) for st in streams),
                      "stale_rejected": status.counters.get("stale_rejected", 0),
                      "retries": "", "duplicates_rejected": "", "repeats": "",
-                     "false_failures": len(false), "throughput_tok_s": "",
+                     "false_failures": false, "throughput_tok_s": round(tokens / took, 2),
                      "client_max_gap_s": max(st.max_gap_s for st in streams)})
-            print(f"e3 heartbeat drop {drop}: {len(false)} false failures, {ok}/{len(streams)} "
-                  f"exact", flush=True)
+            print(f"e3 heartbeat drop {drop}: {false} false failures ({len(recoveries)} "
+                  f"recoveries), {ok}/{len(streams)} exact, {tokens / took:.1f} tok/s",
+                  flush=True)
+        finally:
+            session.__exit__(None, None, None)
 
 
 # ---------------------------------------------------------------------- E4
@@ -582,6 +626,8 @@ def main() -> int:
     parser.add_argument("--delays", type=floats, default=[0.0, 5.0, 20.0])
     parser.add_argument("--heartbeat-drops", type=floats, default=[0.2, 0.5, 0.7])
     parser.add_argument("--heartbeat-seconds", type=float, default=60.0)
+    parser.add_argument("--heartbeat-ready-s", type=float, default=300.0,
+                        help="give up on a heartbeat-loss level if the cluster is not up by then")
     # E4
     parser.add_argument("--stages", type=ints, default=[1, 2, 3])
     parser.add_argument("--microbatches", type=ints, default=[1, 2, 3, 4, 6])
