@@ -6,6 +6,7 @@
 source "$HOME/miniforge3/etc/profile.d/conda.sh"
 conda activate relaylm
 export PIP_NO_CACHE_DIR=1
+export PYTHONUNBUFFERED=1          # job logs show progress as it happens
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
   export HF_HOME="/scratch/$USER/hf_cache"
   export RELAYLM_PORT_BASE=$((20000 + SLURM_JOB_ID % 20000))
