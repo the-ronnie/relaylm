@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Callable
 
@@ -41,6 +41,7 @@ class Member:
     lease_expiry: float
     heartbeats: int = 0
     state: WorkerState = WorkerState.ALIVE
+    stats: dict = field(default_factory=dict)
 
 
 class Membership:
@@ -56,7 +57,7 @@ class Membership:
         self.epoch = 0
 
     def heartbeat(self, worker_id: str, role: str, address: str, gpu_name: str,
-                  incarnation: int) -> HeartbeatOutcome:
+                  incarnation: int, stats: dict | None = None) -> HeartbeatOutcome:
         now = self._clock()
         with self._lock:
             m = self._members.get(worker_id)
@@ -72,6 +73,8 @@ class Membership:
             m.last_heartbeat = now
             m.lease_expiry = now + self.lease_s
             m.heartbeats += 1
+            if stats:
+                m.stats = dict(stats)
             return outcome
 
     def check_leases(self) -> list[Member]:
@@ -91,4 +94,5 @@ class Membership:
     def snapshot(self) -> tuple[float, list[Member]]:
         """Current clock reading and a copy of every member."""
         with self._lock:
-            return self._clock(), [replace(m) for m in self._members.values()]
+            return self._clock(), [replace(m, stats=dict(m.stats))
+                                   for m in self._members.values()]

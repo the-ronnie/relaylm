@@ -22,6 +22,9 @@ class ModelConfig:
     name: str
     revision: str = "main"
     dtype: str = "float32"
+    # Activations between stages. "float16" halves the bytes but changes results, so it
+    # is a separate, labelled mode for the network-cost experiment only (plan correction 3).
+    wire_dtype: str = "float32"
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,9 @@ class SchedulerConfig:
     # prefill: prompt plus generated tokens in one pass. Faster, but the different shapes
     #   can change rounding, so outputs may diverge; report match rate.
     replay: str = "exact"
+    # continuous: requests join and leave every iteration. static: a batch is formed from
+    # what is waiting and runs until every request in it finishes (a baseline for E4).
+    batching: str = "continuous"
 
 
 @dataclass(frozen=True)
@@ -315,6 +321,11 @@ def validate(config: ClusterConfig) -> None:
         raise ConfigError("scheduler values must be positive (microbatches may be 0)")
     if s.replay not in REPLAY_MODES:
         raise ConfigError(f"scheduler.replay must be one of {REPLAY_MODES}")
+    if s.batching not in ("continuous", "static"):
+        raise ConfigError("scheduler.batching must be continuous or static")
+
+    if config.model.wire_dtype not in ("float32", "float16"):
+        raise ConfigError("model.wire_dtype must be float32 or float16")
 
     r = config.recovery
     if r.strategy not in STRATEGIES:

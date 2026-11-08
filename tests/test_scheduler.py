@@ -39,9 +39,10 @@ class FakePipeline:
 
 
 def make(microbatches=1, max_requests=8, max_tokens=4096, accept=True, replay="exact",
-         on_lost=lambda reason: None, clock=time.monotonic):
+         on_lost=lambda reason: None, clock=time.monotonic, batching="continuous"):
     pipe = FakePipeline(accept)
-    s = Scheduler(SchedulerSettings(microbatches, max_requests, max_tokens, 4, 1000, replay),
+    s = Scheduler(SchedulerSettings(microbatches, max_requests, max_tokens, 4, 1000, replay,
+                                    batching=batching),
                   {EOS}, pipe.send, pipe.release, clock=clock, on_lost=on_lost)
     s.set_epoch(1)
     s.start()
@@ -121,6 +122,23 @@ def test_continuous_batching_admits_new_request_mid_flight(stop_after):
     b2 = pipe.wait_batches(2)[1]
     assert [(x.request_id, x.step, x.num_tokens) for x in b2.slots] == [("a", 1, 1), ("b", 0, 3)]
     assert tensor_codec.decode_numpy(b2.token_ids).tolist() == [10, 3, 4, 5]
+
+
+def test_static_batching_waits_for_the_whole_batch(stop_after):
+    s, pipe = make(batching="static")
+    stop_after(s)
+    a, b = Request("a", [1], max_new_tokens=1), Request("b", [2], max_new_tokens=3)
+    s.submit(a)
+    s.submit(b)
+    first = pipe.wait_batches(1)[0]
+    assert [x.request_id for x in first.slots] == ["a", "b"]
+    s.submit(Request("c", [3], max_new_tokens=2))           # arrives mid-batch
+    answer(s, first, {"a": 5, "b": 5})                     # a finishes, b goes on
+    second = pipe.wait_batches(2)[1]
+    assert [x.request_id for x in second.slots] == ["b"]   # c waits: static batching
+    answer(s, second, {"b": 6})
+    answer(s, pipe.wait_batches(3)[2], {"b": 7})           # b finishes
+    assert [x.request_id for x in pipe.wait_batches(4)[3].slots] == ["c"]
 
 
 def test_requests_spread_over_groups(stop_after):

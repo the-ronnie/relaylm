@@ -1,14 +1,22 @@
-"""Load generator: send many requests at once and measure throughput and latency.
+"""Load generator: send many requests and measure throughput and latency.
 
     python -m relaylm.bench --address localhost:50050 --requests 48 --max-new-tokens 64
+    python -m relaylm.bench --requests 96 --rate 4      # open loop: Poisson arrivals, 4/s
+
+Closed loop (default): every request is sent at once (or `--concurrency` at a time).
+Open loop: requests arrive at exponentially distributed gaps (seeded), whether or not
+earlier ones have finished, which is what a request-rate sweep needs.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import statistics
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -58,6 +66,35 @@ def run_load(address: str, prompts: list[list[int]], max_new_tokens: int,
     return summarize(results), results
 
 
+def run_open_loop(address: str, prompts: list[list[int]], max_new_tokens: int, rate: float,
+                  seed: int = 0, timeout: float = 600) -> tuple[dict, list[Generation]]:
+    """Send prompts at Poisson arrivals of `rate` per second."""
+    stub = stub_for(address)
+    rng = random.Random(seed)
+    results: list[Generation | None] = [None] * len(prompts)
+
+    def one(i, p):
+        results[i] = generate(stub, prompt_token_ids=p, max_new_tokens=max_new_tokens,
+                              timeout=timeout)
+
+    threads = []
+    next_at = time.perf_counter()
+    for i, p in enumerate(prompts):
+        delay = next_at - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
+        t = threading.Thread(target=one, args=(i, p), daemon=True)
+        t.start()
+        threads.append(t)
+        next_at += rng.expovariate(rate)
+    for t in threads:
+        t.join()
+    done = [g for g in results if g is not None]
+    summary = summarize(done)
+    summary["offered_rate"] = rate
+    return summary, done
+
+
 def load_prompt_ids(path: str | Path, n: int) -> list[list[int]]:
     """Prompt token ids from a golden file, repeated to n requests."""
     rows = [json.loads(line) for line in open(path) if line.strip()]
@@ -72,10 +109,17 @@ def main() -> int:
     parser.add_argument("--requests", type=int, default=48)
     parser.add_argument("--concurrency", type=int, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--rate", type=float, default=0,
+                        help="open loop: requests per second (0 = all at once)")
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    summary, _ = run_load(args.address, load_prompt_ids(args.prompts, args.requests),
-                          args.max_new_tokens, args.concurrency)
+    prompts = load_prompt_ids(args.prompts, args.requests)
+    if args.rate:
+        summary, _ = run_open_loop(args.address, prompts, args.max_new_tokens, args.rate,
+                                   args.seed)
+    else:
+        summary, _ = run_load(args.address, prompts, args.max_new_tokens, args.concurrency)
     print(json.dumps(summary, indent=2))
     return 0 if summary["errors"] == 0 else 1
 

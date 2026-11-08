@@ -104,6 +104,7 @@ message HeartbeatRequest {
   string gpu_name = 4;
   uint64 incarnation = 5;            // unique per process start; a restarted worker gets a new one
   uint64 epoch_seen = 6;             // latest epoch this worker has applied
+  map<string, double> stats = 7;     // the worker's counters (batches, bytes sent, ...)
 }
 
 message HeartbeatReply {
@@ -208,6 +209,7 @@ message WorkerStatus {
   int64 lease_remaining_ms = 7;      // negative once the lease has run out
   uint64 last_heartbeat_age_ms = 8;
   uint64 incarnation = 9;
+  map<string, double> stats = 10;    // counters from the worker's latest heartbeat
 }
 
 // One reconfiguration after a failure (or a lost batch), for tests and experiments.

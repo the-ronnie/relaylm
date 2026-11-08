@@ -158,7 +158,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
         c = self.c
         m = c.membership
         outcome = m.heartbeat(request.worker_id, request.role, request.address,
-                              request.gpu_name, request.incarnation)
+                              request.gpu_name, request.incarnation, dict(request.stats))
         if outcome is HeartbeatOutcome.REJECTED:
             log.warning("rejected heartbeat from %s (incarnation %d): already declared failed",
                         request.worker_id, request.incarnation)
@@ -191,7 +191,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                     gpu_name=x.gpu_name, state=x.state.value, heartbeats=x.heartbeats,
                     lease_remaining_ms=int((x.lease_expiry - now) * 1000),
                     last_heartbeat_age_ms=int((now - x.last_heartbeat) * 1000),
-                    incarnation=x.incarnation,
+                    incarnation=x.incarnation, stats=x.stats,
                 )
                 for x in sorted(members, key=lambda x: x.worker_id)
             ],
@@ -296,7 +296,7 @@ class Coordinator:
         self.scheduler = Scheduler(
             SchedulerSettings(config.microbatches, s.max_batch_requests, s.max_batch_tokens,
                               s.max_new_tokens, self.spec.max_positions, s.replay,
-                              t.retry_after_s),
+                              t.retry_after_s, s.batching),
             eos, send=self._send_to_first_stage, release=self._queue_release, clock=clock,
             on_lost=self.declare_broken, log_record=self.wal.append if self.wal else None,
         )
@@ -319,6 +319,7 @@ class Coordinator:
         self._retired: dict[str, int] = {}
         self._wake = threading.Event()
         self._watchers: dict[str, int] = {}     # request -> client streams attached
+        self._restored: list[str] = []
         self._watch_lock = threading.Lock()
         self._started_at = self.membership.now()
         if self.restarted:
@@ -441,8 +442,7 @@ class Coordinator:
             else:
                 running.append(req)
         self.scheduler.restore_requests(running, finished)
-        for req in running:
-            self._cancel_later(req.id)     # unless its client comes back
+        self._restored = [r.id for r in running]   # cancelled unless their clients return
         log.warning("restarted from the log (%d records): run %s, epoch %d, pipeline %s, "
                     "%d running and %d finished requests", logged.records, self.run_id,
                     logged.installed_epoch, self._describe(self.pipeline), len(running),
@@ -501,6 +501,8 @@ class Coordinator:
                     if now - self._started_at >= t.lease_s + t.safety_margin_s:
                         self.ready.set()
                         self.declare_broken("coordinator restarted")
+                        for rid in self._restored:     # clients can attach from now on
+                            self._cancel_later(rid)
                 elif now >= self._retry_at:
                     self._configure_initial()
                 continue

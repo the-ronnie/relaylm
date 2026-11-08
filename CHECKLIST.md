@@ -51,11 +51,11 @@ Findings:
 
 ## Phase 3: recovery strategies and durability (Nov 18–21)
 
-- [ ] Strategy C, incremental KV streaming every k steps to the standby's host RAM; promotion under a new epoch
-- [ ] Strategy B, KV checkpoint to local SSD, restart on same GPU, short replay
-- [ ] Write-ahead log with group commit; coordinator restart; client resume from step
-- [ ] Delay/drop proxy and coordinator step retries
-- [ ] Move to Qwen2.5-1.5B and re-check golden outputs
+- [x] Strategy C, incremental KV streaming every k steps to the standby's host RAM; promotion under a new epoch — `relaylm/stage/checkpoints.py` (RamStore), checkpoint thread in `relaylm/stage/runtime.py`, restore points in `Coordinator._restore_points`; the standby preloads every layer; after a promotion the restarted stage becomes the new standby
+- [x] Strategy B, KV checkpoint to local SSD, restart on same GPU, short replay — DiskStore in `relaylm/stage/checkpoints.py`; the coordinator waits for the restarted stage (`recovery.restart_wait_s`)
+- [x] Write-ahead log with group commit; coordinator restart; client resume from step — `relaylm/coordinator/wal.py`, `Coordinator._load`, `generate(resume=True)`; `tests/test_wal.py`, `tests/test_restart.py`
+- [x] Delay/drop proxy and coordinator step retries — `relaylm/proxy.py`, `timing.retry_after_s`, stages recompute a repeated micro-batch (`StageRuntime._prepare_repeat`); `tests/test_proxy.py`
+- [ ] Move to Qwen2.5-1.5B and re-check golden outputs — `configs/qwen1.5b.toml`; golden jobs running on Ada
 
 **Gate: feature freeze Nov 21.** All three strategies run on one node (3 stages plus standby) under the fault scripts.
 

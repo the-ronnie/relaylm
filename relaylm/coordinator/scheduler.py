@@ -66,6 +66,7 @@ class SchedulerSettings:
     max_context: int
     replay: str = "exact"
     retry_after_s: float = 0.0        # resend a micro-batch with no result (0 = never)
+    batching: str = "continuous"      # or "static": admit only when everything finished
 
 
 class State(str, Enum):
@@ -504,6 +505,8 @@ class Scheduler:
         """Move waiting requests into idle groups, keeping group sizes balanced."""
         s = self.settings
         active = sum(len(g) for g in self._groups)
+        if s.batching == "static" and active:
+            return                     # the current batch runs to the end first
         target = max(1, math.ceil((active + len(self._waiting)) / s.microbatches))
         for g in sorted(idle, key=lambda g: len(self._groups[g])):
             budget = s.max_batch_tokens - len(self._groups[g])

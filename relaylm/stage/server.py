@@ -89,6 +89,7 @@ class Heartbeater:
         self.fenced = threading.Event()  # coordinator declared this incarnation failed
         self.sent = 0
         self.epoch_seen = lambda: 0
+        self.stats = lambda: {}
         self.on_fenced = lambda: None
         self.running = threading.Event()   # cleared while frozen (fault tests)
         self.running.set()
@@ -110,6 +111,8 @@ class Heartbeater:
                 return
             try:
                 self.request.epoch_seen = self.epoch_seen()
+                self.request.stats.clear()
+                self.request.stats.update({k: float(v) for k, v in self.stats().items()})
                 reply = self._stub.Heartbeat(self.request, timeout=self.interval_s)
                 self.sent += 1
                 unreachable_logged = False
@@ -182,7 +185,8 @@ class Worker:
                              model_spec.head_dim)
         elif gpu_name is None:
             gpu_name = pick_device()[1]
-        self.runtime = StageRuntime(worker_id, model, loader, disk=disk, pin_memory=pin)
+        self.runtime = StageRuntime(worker_id, model, loader, disk=disk, pin_memory=pin,
+                                    wire_dtype=config.model.wire_dtype)
 
         self._port = self.spec.port if port is None else port
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16),
@@ -194,6 +198,7 @@ class Worker:
             config.timing.heartbeat_interval_s, gpu_name or "unknown",
         )
         self.heartbeater.epoch_seen = lambda: self.runtime.epoch_seen
+        self.heartbeater.stats = lambda: dict(self.runtime.stats)
         self.heartbeater.on_fenced = self.runtime.fence
         self.port: int | None = None
 

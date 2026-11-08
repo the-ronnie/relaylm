@@ -114,20 +114,29 @@ class Credit(_message.Message):
     def __init__(self, epoch: _Optional[int] = ..., from_worker: _Optional[str] = ..., credits: _Optional[int] = ...) -> None: ...
 
 class HeartbeatRequest(_message.Message):
-    __slots__ = ("worker_id", "role", "address", "gpu_name", "incarnation", "epoch_seen")
+    __slots__ = ("worker_id", "role", "address", "gpu_name", "incarnation", "epoch_seen", "stats")
+    class StatsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: float
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[float] = ...) -> None: ...
     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
     ADDRESS_FIELD_NUMBER: _ClassVar[int]
     GPU_NAME_FIELD_NUMBER: _ClassVar[int]
     INCARNATION_FIELD_NUMBER: _ClassVar[int]
     EPOCH_SEEN_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
     worker_id: str
     role: str
     address: str
     gpu_name: str
     incarnation: int
     epoch_seen: int
-    def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., incarnation: _Optional[int] = ..., epoch_seen: _Optional[int] = ...) -> None: ...
+    stats: _containers.ScalarMap[str, float]
+    def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., incarnation: _Optional[int] = ..., epoch_seen: _Optional[int] = ..., stats: _Optional[_Mapping[str, float]] = ...) -> None: ...
 
 class HeartbeatReply(_message.Message):
     __slots__ = ("accepted", "lease_ms", "current_epoch", "reason")
@@ -258,7 +267,14 @@ class StatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class WorkerStatus(_message.Message):
-    __slots__ = ("worker_id", "role", "address", "gpu_name", "state", "heartbeats", "lease_remaining_ms", "last_heartbeat_age_ms", "incarnation")
+    __slots__ = ("worker_id", "role", "address", "gpu_name", "state", "heartbeats", "lease_remaining_ms", "last_heartbeat_age_ms", "incarnation", "stats")
+    class StatsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: float
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[float] = ...) -> None: ...
     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
     ADDRESS_FIELD_NUMBER: _ClassVar[int]
@@ -268,6 +284,7 @@ class WorkerStatus(_message.Message):
     LEASE_REMAINING_MS_FIELD_NUMBER: _ClassVar[int]
     LAST_HEARTBEAT_AGE_MS_FIELD_NUMBER: _ClassVar[int]
     INCARNATION_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
     worker_id: str
     role: str
     address: str
@@ -277,7 +294,8 @@ class WorkerStatus(_message.Message):
     lease_remaining_ms: int
     last_heartbeat_age_ms: int
     incarnation: int
-    def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., state: _Optional[str] = ..., heartbeats: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., last_heartbeat_age_ms: _Optional[int] = ..., incarnation: _Optional[int] = ...) -> None: ...
+    stats: _containers.ScalarMap[str, float]
+    def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., state: _Optional[str] = ..., heartbeats: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., last_heartbeat_age_ms: _Optional[int] = ..., incarnation: _Optional[int] = ..., stats: _Optional[_Mapping[str, float]] = ...) -> None: ...
 
 class RecoveryEvent(_message.Message):
     __slots__ = ("epoch", "reason", "replaced", "detect_s", "reconfigure_s", "wait_s", "catch_up_s", "caught_up", "replayed_requests", "replayed_tokens", "replay_mismatches", "strategy", "kept_tokens", "checkpoint_query_s", "planned")

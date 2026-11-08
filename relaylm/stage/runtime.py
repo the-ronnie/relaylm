@@ -86,8 +86,10 @@ class CheckpointPlan:
 
 class StageRuntime:
     def __init__(self, worker_id: str, model: StageModel | None, loader: Loader | None = None,
-                 disk: DiskStore | None = None, pin_memory: bool = False):
+                 disk: DiskStore | None = None, pin_memory: bool = False,
+                 wire_dtype: str = "float32"):
         self.worker_id = worker_id
+        self.wire_dtype = wire_dtype          # activations sent downstream
         self.model = model
         self._loader = loader
         self.disk = disk                      # strategy B checkpoints of this worker's layers
@@ -121,7 +123,8 @@ class StageRuntime:
                       "reconfigures": 0, "stale_rejected": 0, "stale_dropped": 0,
                       "sends_abandoned": 0, "checkpoints_sent": 0, "checkpoint_bytes": 0,
                       "checkpoint_failures": 0, "checkpoint_resends": 0, "restored_tokens": 0,
-                      "checkpoints_stored": 0, "checkpoints_refused": 0, "repeats": 0}
+                      "checkpoints_stored": 0, "checkpoints_refused": 0, "repeats": 0,
+                      "messages_sent": 0, "bytes_sent": 0}
 
     @property
     def epoch(self) -> int:
@@ -568,9 +571,14 @@ class StageRuntime:
                     method = self._stub(route.coordinator, pb_grpc.CoordinatorStub,
                                         batch.epoch).ReportTokens
                 else:
+                    if self.wire_dtype == "float16":
+                        import torch
+                        out = out.to(dtype=torch.float16)
                     msg = pb.ForwardBatch(epoch=batch.epoch, batch_id=batch.batch_id,
                                           slots=batch.slots, hidden=tensor_codec.encode(out))
                     method = self._stub(route.next_hop, pb_grpc.StageStub, batch.epoch).Forward
+                self.stats["messages_sent"] += 1
+                self.stats["bytes_sent"] += msg.ByteSize()
                 ack = self._call(method, msg, batch.epoch)
                 if ack is not None and not ack.accepted:
                     (log.debug if ack.reason.startswith("duplicate") else log.warning)(
