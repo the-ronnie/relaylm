@@ -294,66 +294,68 @@ def e2(args) -> None:
                 prompts = long_prompts(rows, length, args.requests, seed=length)
                 ids = [{"id": f"L{length}-{i}", "prompt_token_ids": p}
                        for i, p in enumerate(prompts)]
-                # Steady state, no failure: the reference outputs and the throughput.
-                s.settle()
-                before_stats = s.worker_stats()
-                start = time.perf_counter()
-                ref = run_streams([Stream(s.stub, r, args.max_new) for r in ids])
-                took = time.perf_counter() - start
-                after_stats = s.worker_stats()
-                tokens = sum(len(st.tokens) for st in ref)
-                ckpt = sum(after_stats[w].get("checkpoint_bytes", 0)
-                           - before_stats.get(w, {}).get("checkpoint_bytes", 0)
-                           for w in after_stats)
-                out.add({"kind": "steady", "config": spec, "strategy": strategy,
-                         "k": s.config.recovery.checkpoint_interval if strategy != "A" else "", "context": length,
-                         "requests": args.requests, "fail_at": "", "seconds": round(took, 3),
-                         "tokens": tokens, "throughput_tok_s": round(tokens / took, 2),
-                         "checkpoint_mb": round(ckpt / 2**20, 2), "exact_requests": "",
-                         "client_max_gap_s": max(st.max_gap_s for st in ref),
-                         **recovery_cols(None)})
-                print(f"e2 {spec} L{length}: steady {tokens / took:.1f} tok/s, checkpoints "
-                      f"{ckpt / 2**20:.1f} MB", flush=True)
-                for fail_at in args.fail_at:
-                    if fail_at >= args.max_new - 2:
-                        continue
-                    plan = FaultPlan(length * 1000 + fail_at)
+                for rep in range(args.rep_start, args.rep_start + args.reps):
+                    # Steady state, no failure: the reference outputs and the throughput.
                     s.settle()
-                    victim = plan.victim(list(s.status().pipeline))
-                    s.doom(victim)
-                    before = len(s.status().recoveries)
-                    lock, fired = threading.Lock(), []
-
-                    def trigger(event, victim=victim, fail_at=fail_at):
-                        with lock:
-                            if event.step == fail_at and not fired:
-                                fired.append(True)
-                                s.cluster.signal(victim, signal.SIGKILL)
-
-                    streams = [Stream(s.stub, r, args.max_new, trigger if i == 0 else None)
-                               for i, r in enumerate(ids)]
-                    run_streams(streams)
-                    # No kill if the first request ended (end of sequence) before fail_at.
-                    rec = s.recovery_after(before) if fired else None
-                    if not fired:
-                        s.dead.discard((victim, incarnation(s.status(), victim)))
-                    exact = sum(st.tokens == r.tokens for st, r in zip(streams, ref))
-                    out.add({"kind": "fault", "config": spec, "strategy": strategy,
+                    before_stats = s.worker_stats()
+                    start = time.perf_counter()
+                    ref = run_streams([Stream(s.stub, r, args.max_new) for r in ids])
+                    took = time.perf_counter() - start
+                    after_stats = s.worker_stats()
+                    tokens = sum(len(st.tokens) for st in ref)
+                    ckpt = sum(after_stats[w].get("checkpoint_bytes", 0)
+                               - before_stats.get(w, {}).get("checkpoint_bytes", 0)
+                               for w in after_stats)
+                    out.add({"kind": "steady", "rep": rep, "config": spec, "strategy": strategy,
                              "k": s.config.recovery.checkpoint_interval if strategy != "A" else "", "context": length,
-                             "requests": args.requests, "fail_at": fail_at, "seconds": "",
-                             "tokens": "", "throughput_tok_s": "", "checkpoint_mb": "",
-                             "exact_requests": exact,
-                             "client_max_gap_s": max(st.max_gap_s for st in streams),
-                             "killed": bool(fired), **recovery_cols(rec)})
-                    if not fired:
-                        print(f"e2 {spec} L{length} fail@{fail_at}: no kill, the first request "
-                              f"ended after {len(streams[0].tokens)} tokens", flush=True)
-                        continue
-                    print(f"e2 {spec} L{length} fail@{fail_at}: kill {victim}, stall "
-                          f"{max(st.max_gap_s for st in streams):.2f}s, kept "
-                          f"{rec.kept_tokens if rec else '?'}, replayed "
-                          f"{rec.replayed_tokens if rec else '?'}, {exact}/{len(ids)} same as "
-                          f"no failure", flush=True)
+                             "requests": args.requests, "fail_at": "", "seconds": round(took, 3),
+                             "tokens": tokens, "throughput_tok_s": round(tokens / took, 2),
+                             "checkpoint_mb": round(ckpt / 2**20, 2), "exact_requests": "", "killed": "",
+                             "client_max_gap_s": max(st.max_gap_s for st in ref),
+                             **recovery_cols(None)})
+                    print(f"e2 {spec} L{length}: steady {tokens / took:.1f} tok/s, checkpoints "
+                          f"{ckpt / 2**20:.1f} MB", flush=True)
+                    for fail_at in args.fail_at:
+                        if fail_at >= args.max_new - 2:
+                            continue
+                        plan = FaultPlan(100000 * rep + length * 1000 + fail_at)
+                        s.settle()
+                        victim = plan.victim(list(s.status().pipeline))
+                        s.doom(victim)
+                        before = len(s.status().recoveries)
+                        lock, fired = threading.Lock(), []
+
+                        def trigger(event, victim=victim, fail_at=fail_at):
+                            with lock:
+                                if event.step == fail_at and not fired:
+                                    fired.append(True)
+                                    s.cluster.signal(victim, signal.SIGKILL)
+
+                        streams = [Stream(s.stub, r, args.max_new, trigger)
+                                   for r in ids]
+                        run_streams(streams)
+                        # No kill if every request ended (end of sequence) before fail_at.
+                        rec = s.recovery_after(before) if fired else None
+                        if not fired:
+                            s.dead.discard((victim, incarnation(s.status(), victim)))
+                        exact = sum(st.tokens == r.tokens for st, r in zip(streams, ref))
+                        out.add({"kind": "fault", "rep": rep, "config": spec, "strategy": strategy,
+                                 "k": s.config.recovery.checkpoint_interval if strategy != "A" else "", "context": length,
+                                 "requests": args.requests, "fail_at": fail_at, "seconds": "",
+                                 "tokens": "", "throughput_tok_s": "", "checkpoint_mb": "",
+                                 "exact_requests": exact, "killed": bool(fired),
+                                 "client_max_gap_s": max(st.max_gap_s for st in streams),
+                                 **recovery_cols(rec)})
+                        if not fired:
+                            print(f"e2 {spec} L{length} fail@{fail_at}: no kill, every request "
+                                  f"ended within {max(len(st.tokens) for st in streams)} tokens",
+                                  flush=True)
+                            continue
+                        print(f"e2 {spec} L{length} fail@{fail_at}: kill {victim}, stall "
+                              f"{max(st.max_gap_s for st in streams):.2f}s, kept "
+                              f"{rec.kept_tokens if rec else '?'}, replayed "
+                              f"{rec.replayed_tokens if rec else '?'}, {exact}/{len(ids)} same as "
+                              f"no failure", flush=True)
 
 
 # ---------------------------------------------------------------------- E3
@@ -626,6 +628,10 @@ def main() -> int:
     parser.add_argument("--fail-at", type=ints, default=[16, 48, 112])
     parser.add_argument("--max-new", type=int, default=128)
     parser.add_argument("--requests", type=int, default=4)
+    parser.add_argument("--reps", type=int, default=1,
+                        help="E2: steady run plus fault trials, this many times per context")
+    parser.add_argument("--rep-start", type=int, default=0,
+                        help="E2: first repetition number (picks the fault seeds)")
     # E3
     parser.add_argument("--pauses", type=floats, default=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0])
     parser.add_argument("--repeats", type=int, default=3)
