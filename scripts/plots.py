@@ -1,0 +1,399 @@
+"""Plots and summary tables for the Phase 4 experiments, made from the CSV files only.
+
+    python scripts/plots.py [--results results/experiments] [--out results/plots]
+
+Writes one PNG per figure and summary.md (the numbers behind every figure, as tables).
+Colors: strategies A, B, C take the first three slots of the reference categorical
+palette (blue, orange, aqua), which stay distinguishable for color-blind readers; every
+bar carries its value as text, so no reading depends on color alone.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+SURFACE = "#fcfcfb"
+INK = "#0b0b0b"
+INK_2 = "#52514e"
+GRID = "#e4e3df"
+SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]     # categorical slots 1-4
+STRATEGY_COLOR = {"A": SERIES[0], "B": SERIES[1], "C": SERIES[2]}
+RAMP = ["#86b6ef", "#3987e5", "#1c5cab", "#0d366b"]       # sequential blue, ordinal steps
+
+plt.rcParams.update({
+    "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
+    "axes.edgecolor": GRID, "axes.labelcolor": INK_2, "xtick.color": INK_2,
+    "ytick.color": INK_2, "text.color": INK, "axes.grid": True, "grid.color": GRID,
+    "grid.linewidth": 0.8, "axes.axisbelow": True, "axes.spines.top": False,
+    "axes.spines.right": False, "font.size": 10, "axes.titlesize": 11,
+    "axes.titleweight": "bold", "legend.frameon": False, "lines.linewidth": 2,
+    "lines.markersize": 6,
+})
+
+
+def read(results: Path, exp: str) -> list[dict]:
+    rows = []
+    for path in sorted((results / exp).glob("*.csv")):
+        with open(path) as f:
+            rows += list(csv.DictReader(f))
+    return rows
+
+
+def num(x, default=None):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def med(values):
+    values = [v for v in values if v is not None]
+    return statistics.median(values) if values else None
+
+
+def bar_labels(ax, bars, fmt="{:.2f}"):
+    for b in bars:
+        h = b.get_height()
+        if h == h:   # not NaN
+            ax.annotate(fmt.format(h), (b.get_x() + b.get_width() / 2, h),
+                        xytext=(0, 3), textcoords="offset points", ha="center",
+                        va="bottom", fontsize=8, color=INK_2)
+
+
+def save(fig, out: Path, name: str) -> None:
+    fig.tight_layout()
+    fig.savefig(out / f"{name}.png", dpi=180)
+    plt.close(fig)
+    print(f"wrote {out / name}.png")
+
+
+def table(title: str, header: list[str], rows: list[list]) -> str:
+    def cell(v):
+        if isinstance(v, float):
+            return f"{v:.3g}" if abs(v) < 1000 else f"{v:.0f}"
+        return str(v)
+    lines = [f"### {title}", "", "| " + " | ".join(header) + " |",
+             "| " + " | ".join("---" for _ in header) + " |"]
+    lines += ["| " + " | ".join(cell(v) for v in r) + " |" for r in rows]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------- E1
+
+def e1(rows, out) -> str:
+    if not rows:
+        return ""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["strategy"], int(r["batch"]))].append(r)
+    strategies = sorted({s for s, _ in groups})
+    batches = sorted({b for _, b in groups})
+
+    fig, axes = plt.subplots(1, 2, figsize=(9, 3.6))
+    width = 0.8 / len(strategies)
+    for i, s in enumerate(strategies):
+        xs = [j + (i - (len(strategies) - 1) / 2) * width for j in range(len(batches))]
+        stall = [med(num(r["client_max_gap_s"]) for r in groups[(s, b)]) for b in batches]
+        replay = [med(num(r["replayed_tokens"]) for r in groups[(s, b)]) for b in batches]
+        bar_labels(axes[0], axes[0].bar(xs, stall, width * 0.9, color=STRATEGY_COLOR[s],
+                                        label=f"Strategy {s}"))
+        bar_labels(axes[1], axes[1].bar(xs, replay, width * 0.9, color=STRATEGY_COLOR[s]),
+                   "{:.0f}")
+    for ax, title, ylabel in [(axes[0], "Client stall after kill -9 (median)", "seconds"),
+                              (axes[1], "Tokens recomputed per recovery (median)", "tokens")]:
+        ax.set_xticks(range(len(batches)), [f"batch {b}" for b in batches])
+        ax.set_title(title, loc="left")
+        ax.set_ylabel(ylabel)
+        ax.grid(axis="x", visible=False)
+    axes[0].legend(loc="upper left")
+    save(fig, out, "e1_recovery")
+
+    body = []
+    for (s, b), rs in sorted(groups.items()):
+        exact = sum(int(r["exact_requests"]) for r in rs)
+        total = sum(int(r["requests"]) for r in rs)
+        body.append([s, b, len(rs), f"{exact}/{total}",
+                     min(num(r["token_match_rate"], 1) for r in rs),
+                     max(int(r["first_divergence"] or 0) for r in rs),
+                     med(num(r["client_max_gap_s"]) for r in rs),
+                     med(num(r["detect_s"]) for r in rs),
+                     med(num(r["catch_up_s"]) for r in rs),
+                     med(num(r["kept_tokens"]) for r in rs),
+                     med(num(r["replayed_tokens"]) for r in rs),
+                     sum(int(num(r["replay_mismatches"], 0)) for r in rs)])
+    return table("E1: recovery preserves output", [
+        "strategy", "batch", "trials", "exact requests", "worst token match",
+        "first divergent step (worst)", "stall s (median)", "detect s", "replay s",
+        "KV kept", "tokens replayed", "replay mismatches"], body)
+
+
+# ---------------------------------------------------------------------- E2
+
+def e2(rows, out) -> str:
+    if not rows:
+        return ""
+    faults = [r for r in rows if r["kind"] == "fault" and r["recovered"] == "True"]
+    steady = [r for r in rows if r["kind"] == "steady"]
+    contexts = sorted({int(r["context"]) for r in rows})
+    configs = sorted({r["config"] for r in rows}, key=lambda c: (c[0], int(c[1:] or 0)))
+    main = [c for c in configs if c in ("A", "B4", "C4")] or configs[:3]
+
+    fig, axes = plt.subplots(1, len(contexts), figsize=(3.4 * len(contexts), 3.4),
+                             sharey=True, squeeze=False)
+    for ax, ctx in zip(axes[0], contexts):
+        for c in main:
+            pts = defaultdict(list)
+            for r in faults:
+                if r["config"] == c and int(r["context"]) == ctx:
+                    pts[int(r["fail_at"])].append(num(r["client_max_gap_s"]))
+            xs = sorted(pts)
+            ax.plot(xs, [med(pts[x]) for x in xs], marker="o", color=STRATEGY_COLOR[c[0]],
+                    label=c if c == "A" else f"{c[0]}, k={c[1:]}")
+        ax.set_title(f"{ctx}-token prompts", loc="left")
+        ax.set_xlabel("tokens generated before the kill")
+        ax.set_xticks(sorted({int(r["fail_at"]) for r in faults}))
+        ax.set_ylim(bottom=0)
+    axes[0][0].set_ylabel("client stall (s)")
+    axes[0][0].legend(loc="best", fontsize=8)
+    save(fig, out, "e2_stall")
+
+    # Steady-state cost of checkpointing: throughput relative to strategy A.
+    base = {int(r["context"]): med(num(x["throughput_tok_s"]) for x in steady
+                                   if x["config"] == "A" and x["context"] == r["context"])
+            for r in steady}
+    others = [c for c in configs if c != "A"]
+    if others and any(base.values()):
+        fig, ax = plt.subplots(figsize=(7, 3.4))
+        width = 0.8 / len(others)
+        palette = {c: STRATEGY_COLOR[c[0]] for c in others}
+        for i, c in enumerate(others):
+            xs = [j + (i - (len(others) - 1) / 2) * width for j in range(len(contexts))]
+            ys = []
+            for ctx in contexts:
+                t = med(num(r["throughput_tok_s"]) for r in steady
+                        if r["config"] == c and int(r["context"]) == ctx)
+                ys.append(100 * (t / base[ctx] - 1) if t and base.get(ctx) else float("nan"))
+            bars = ax.bar(xs, ys, width * 0.9, color=palette[c],
+                          alpha=1.0 if c[1:] == "4" else 0.55, label=f"{c[0]}, k={c[1:]}")
+            bar_labels(ax, bars, "{:+.1f}%")
+        ax.axhline(0, color=INK_2, linewidth=0.8)
+        ax.set_xticks(range(len(contexts)), [f"{c} tokens" for c in contexts])
+        ax.set_ylabel("throughput vs strategy A (%)")
+        ax.set_title("Steady-state cost of checkpointing (no failures)", loc="left")
+        ax.grid(axis="x", visible=False)
+        ax.legend(ncol=len(others), loc="lower left", fontsize=8)
+        save(fig, out, "e2_overhead")
+
+    body = []
+    for c in configs:
+        for ctx in contexts:
+            st = [r for r in steady if r["config"] == c and int(r["context"]) == ctx]
+            for fa in sorted({int(r["fail_at"]) for r in faults}):
+                fs = [r for r in faults if r["config"] == c and int(r["context"]) == ctx
+                      and int(r["fail_at"]) == fa]
+                if not fs:
+                    continue
+                body.append([c, ctx, fa, med(num(r["client_max_gap_s"]) for r in fs),
+                             med(num(r["reconfigure_s"]) for r in fs),
+                             med(num(r["catch_up_s"]) for r in fs),
+                             med(num(r["kept_tokens"]) for r in fs),
+                             med(num(r["replayed_tokens"]) for r in fs),
+                             med(num(r["throughput_tok_s"]) for r in st),
+                             med(num(r["checkpoint_mb"]) for r in st),
+                             f"{sum(int(r['exact_requests']) for r in fs)}/"
+                             f"{sum(int(r['requests']) for r in fs)}"])
+    return table("E2: checkpoint crossover", [
+        "config", "prompt tokens", "killed after", "stall s", "reconfigure s", "replay s",
+        "KV kept", "tokens replayed", "steady tok/s", "checkpoint MB", "same as no failure"],
+        body)
+
+
+# ---------------------------------------------------------------------- E3
+
+def e3(rows, out) -> str:
+    if not rows:
+        return ""
+    text = ""
+    pauses = [r for r in rows if r["test"] == "pause"]
+    if pauses:
+        lease = num(pauses[0]["lease_s"]) + num(pauses[0]["margin_s"])
+        by = defaultdict(list)
+        for r in pauses:
+            by[num(r["pause_s"])].append(r)
+        xs = sorted(by)
+        fig, axes = plt.subplots(1, 2, figsize=(9, 3.4))
+        frac = [sum(r["recovered"] == "True" for r in by[x]) / len(by[x]) for x in xs]
+        axes[0].plot(xs, frac, marker="o", color=SERIES[0])
+        axes[0].set_ylabel("trials with a recovery")
+        axes[0].set_ylim(-0.05, 1.05)
+        det = [(x, med(num(r["detect_s"]) for r in by[x])) for x in xs]
+        det = [(x, d) for x, d in det if d is not None]
+        axes[1].plot([x for x, _ in det], [d for _, d in det], marker="o", color=SERIES[0])
+        axes[1].set_ylabel("time to declare failure (s)")
+        axes[1].set_ylim(bottom=0)
+        axes[1].set_xlim(axes[0].get_xlim())
+        for ax, title in [(axes[0], "Pause length vs failure declared"),
+                          (axes[1], "Detection time when declared")]:
+            ax.axvline(lease, color=INK_2, linestyle="--", linewidth=1)
+            ax.annotate("lease + margin", (lease, ax.get_ylim()[1]), xytext=(4, -12),
+                        textcoords="offset points", fontsize=8, color=INK_2)
+            ax.set_xlabel("pause (s)")
+            ax.set_title(title, loc="left")
+        save(fig, out, "e3_pause")
+        text += table("E3a: pauses (SIGSTOP/SIGCONT)", [
+            "pause s", "trials", "recovered", "detect s (median)", "exact", "client errors",
+            "stale results refused"],
+            [[x, len(by[x]), sum(r["recovered"] == "True" for r in by[x]),
+              med(num(r["detect_s"]) for r in by[x]),
+              f"{sum(int(r['exact_requests']) for r in by[x])}/{len(by[x])}",
+              sum(int(r["client_errors"]) for r in by[x]),
+              sum(int(num(r["stale_rejected"], 0)) for r in by[x])] for x in xs])
+    drops = [r for r in rows if r["test"] == "drop"]
+    if drops:
+        delays = sorted({num(r["delay_ms"]) for r in drops})
+        fig, ax = plt.subplots(figsize=(6, 3.4))
+        for i, d in enumerate(delays):
+            pts = sorted((num(r["drop"]), num(r["throughput_tok_s"])) for r in drops
+                         if num(r["delay_ms"]) == d)
+            ax.plot([100 * p for p, _ in pts], [t for _, t in pts], marker="o",
+                    color=RAMP[min(i, len(RAMP) - 1)], label=f"{d:.0f} ms delay")
+        ax.set_xlabel("messages dropped (%)")
+        ax.set_ylabel("throughput (tokens/s)")
+        ax.set_title("Lost and delayed messages: throughput", loc="left")
+        ax.legend()
+        save(fig, out, "e3_drop")
+        text += table("E3b: delay/drop proxy on Forward and ReportTokens", [
+            "drop", "delay ms", "exact", "client errors", "batches resent",
+            "repeated results refused", "stages recomputed a repeat", "reconfigurations",
+            "tok/s"],
+            [[num(r["drop"]), num(r["delay_ms"]), f"{r['exact_requests']}/{r['requests']}",
+              r["client_errors"], r["retries"], r["duplicates_rejected"], r["repeats"],
+              "yes" if r["recovered"] == "True" else "no", num(r["throughput_tok_s"])]
+             for r in sorted(drops, key=lambda r: (num(r["drop"]), num(r["delay_ms"])))])
+    hb = [r for r in rows if r["test"] == "heartbeat-drop"]
+    if hb:
+        text += table("E3c: lost heartbeats", [
+            "heartbeats dropped", "false failure declarations", "requests", "exact",
+            "client errors"],
+            [[num(r["drop"]), r["false_failures"], r["requests"], r["exact_requests"],
+              r["client_errors"]] for r in sorted(hb, key=lambda r: num(r["drop"]))])
+    return text
+
+
+# ---------------------------------------------------------------------- E4
+
+def e4(rows, out) -> str:
+    if not rows:
+        return ""
+    closed = [r for r in rows if r["load"] == "closed"]
+    opened = [r for r in rows if r["load"] == "open"]
+    setups = list(dict.fromkeys(r["setup"] for r in closed))
+    fig, ax = plt.subplots(figsize=(8, 3.6))
+    vals = [med(num(r["throughput_tok_s"]) for r in closed if r["setup"] == s) for s in setups]
+    bars = ax.bar(range(len(setups)), vals, 0.6, color=SERIES[0])
+    bar_labels(ax, bars, "{:.0f}")
+    ax.set_xticks(range(len(setups)), [s.replace("stage-", " stage, ").replace("mb", "mb ")
+                                       for s in setups], rotation=25, ha="right", fontsize=8)
+    ax.set_ylabel("tokens/s")
+    ax.set_title("Throughput, 48 requests at once (closed loop)", loc="left")
+    ax.grid(axis="x", visible=False)
+    save(fig, out, "e4_throughput")
+    if opened:
+        names = list(dict.fromkeys(r["setup"] for r in opened))
+        fig, axes = plt.subplots(1, 2, figsize=(9, 3.4))
+        for i, s in enumerate(names):
+            pts = sorted((num(r["rate"]), num(r["ttft_ms_p50"]), num(r["latency_s_p99"]))
+                         for r in opened if r["setup"] == s)
+            color = SERIES[i % len(SERIES)]
+            axes[0].plot([p[0] for p in pts], [p[1] for p in pts], marker="o", color=color,
+                         label=s)
+            axes[1].plot([p[0] for p in pts], [p[2] for p in pts], marker="o", color=color)
+        axes[0].set_ylabel("time to first token, p50 (ms)")
+        axes[1].set_ylabel("request latency, p99 (s)")
+        for ax in axes:
+            ax.set_xlabel("offered load (requests/s)")
+        axes[0].set_title("Open loop: first token", loc="left")
+        axes[1].set_title("Open loop: tail latency", loc="left")
+        axes[0].legend(fontsize=8)
+        save(fig, out, "e4_latency")
+    body = [[s, med(num(r["throughput_tok_s"]) for r in closed if r["setup"] == s),
+             med(num(r["ttft_ms_p50"]) for r in closed if r["setup"] == s),
+             med(num(r["ttft_ms_p99"]) for r in closed if r["setup"] == s),
+             med(num(r["latency_s_p50"]) for r in closed if r["setup"] == s),
+             med(num(r["latency_s_p99"]) for r in closed if r["setup"] == s)]
+            for s in setups]
+    text = table("E4a: closed loop", ["setup", "tok/s", "TTFT p50 ms", "TTFT p99 ms",
+                                      "latency p50 s", "latency p99 s"], body)
+    if opened:
+        text += table("E4b: open loop", ["setup", "offered req/s", "tok/s", "TTFT p50 ms",
+                                         "TTFT p99 ms", "latency p99 s"],
+                      [[r["setup"], num(r["rate"]), num(r["throughput_tok_s"]),
+                        num(r["ttft_ms_p50"]), num(r["ttft_ms_p99"]), num(r["latency_s_p99"])]
+                       for r in opened])
+    return text
+
+
+# ---------------------------------------------------------------------- E5
+
+def e5(rows, out) -> str:
+    if not rows:
+        return ""
+    a = [r for r in rows if r["strategy"] == "A"]
+    c = [r for r in rows if r["strategy"] == "C"]
+    fig, axes = plt.subplots(1, 2, figsize=(9, 3.4))
+    wires = ["float32", "float16"]
+    vals = [med(num(r["bytes_per_token"]) / 1024 for r in a if r["wire"] == w) for w in wires]
+    bars = axes[0].bar(range(2), vals, 0.5, color=[SERIES[0], RAMP[0]])
+    bar_labels(axes[0], bars, "{:.1f} KB")
+    axes[0].set_xticks(range(2), ["fp32 activations", "fp16 activations"])
+    axes[0].set_ylabel("KB per generated token")
+    axes[0].set_title("Bytes between stages per token", loc="left")
+    axes[0].grid(axis="x", visible=False)
+    if c:
+        ks = sorted({int(r["k"]) for r in c})
+        vals = [med(num(r["checkpoint_mb_s"]) for r in c if int(r["k"]) == k) for k in ks]
+        bars = axes[1].bar(range(len(ks)), vals, 0.5, color=STRATEGY_COLOR["C"])
+        bar_labels(axes[1], bars, "{:.2f}")
+        axes[1].set_xticks(range(len(ks)), [f"k={k}" for k in ks])
+        axes[1].set_ylabel("MB/s to the standby")
+        axes[1].set_title("Checkpoint bandwidth (strategy C)", loc="left")
+        axes[1].grid(axis="x", visible=False)
+    save(fig, out, "e5_network")
+    return table("E5: network cost (one node)", [
+        "wire", "strategy", "k", "tok/s", "ms/token", "bytes/token", "checkpoint MB/s",
+        "exact", "token match"],
+        [[r["wire"], r["strategy"], r["k"], num(r["throughput_tok_s"]),
+          num(r["ms_per_token"]), num(r["bytes_per_token"]), num(r["checkpoint_mb_s"]),
+          f"{r['exact_requests']}/{r['requests']}", num(r["token_match_rate"])] for r in rows])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--results", default="results/experiments")
+    parser.add_argument("--out", default="results/plots")
+    args = parser.parse_args()
+    results, out = Path(args.results), Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    parts = ["# Experiment results\n", "Generated by `scripts/plots.py` from "
+             f"`{results}/*/*.csv`. Medians over trials unless noted.\n"]
+    for name, fn in [("e1", e1), ("e2", e2), ("e3", e3), ("e4", e4), ("e5", e5)]:
+        text = fn(read(results, name), out)
+        if text:
+            parts.append(text)
+    (out / "summary.md").write_text("\n".join(parts))
+    print(f"wrote {out / 'summary.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

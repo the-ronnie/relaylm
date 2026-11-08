@@ -241,7 +241,7 @@ def e1(args) -> None:
                         divs = [first_divergence(e, g) for e, g in zip(exp, got)]
                         matched = sum(sum(a == b for a, b in zip(e, g)) for e, g in zip(exp, got))
                         total = sum(max(len(e), len(g)) for e, g in zip(exp, got))
-                        r = {"strategy": strategy, "k": s.config.recovery.checkpoint_interval,
+                        r = {"strategy": strategy, "k": s.config.recovery.checkpoint_interval if strategy != "A" else "",
                              "batch": batch, "seed": seed, "trial": trial, "victim": victim,
                              "kill_after_tokens": at, "requests": batch,
                              "exact_requests": sum(d == 0 for d in divs),
@@ -294,7 +294,7 @@ def e2(args) -> None:
                            - before_stats.get(w, {}).get("checkpoint_bytes", 0)
                            for w in after_stats)
                 out.add({"kind": "steady", "config": spec, "strategy": strategy,
-                         "k": s.config.recovery.checkpoint_interval, "context": length,
+                         "k": s.config.recovery.checkpoint_interval if strategy != "A" else "", "context": length,
                          "requests": args.requests, "fail_at": "", "seconds": round(took, 3),
                          "tokens": tokens, "throughput_tok_s": round(tokens / took, 2),
                          "checkpoint_mb": round(ckpt / 2**20, 2), "exact_requests": "",
@@ -324,7 +324,7 @@ def e2(args) -> None:
                     rec = s.recovery_after(before)
                     exact = sum(st.tokens == r.tokens for st, r in zip(streams, ref))
                     out.add({"kind": "fault", "config": spec, "strategy": strategy,
-                             "k": s.config.recovery.checkpoint_interval, "context": length,
+                             "k": s.config.recovery.checkpoint_interval if strategy != "A" else "", "context": length,
                              "requests": args.requests, "fail_at": fail_at, "seconds": "",
                              "tokens": "", "throughput_tok_s": "", "checkpoint_mb": "",
                              "exact_requests": exact,
