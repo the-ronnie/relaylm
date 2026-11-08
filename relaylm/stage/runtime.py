@@ -20,6 +20,13 @@ that request starts from there, so the standby's copy never has a hole.
 
 Any worker can act as the standby: it then serves no layers and keeps the checkpoints it
 is sent (in host RAM) until it is promoted or the requests finish.
+
+Repeated micro-batches. The coordinator resends a micro-batch whose result is late (a
+message may have been lost on the way, anywhere in the pipeline). A stage that already
+applied it cuts each request's KV back to where the batch starts and computes it again:
+the same inputs on the same KV give the same outputs, and the result travels on, so a
+loss further down is repaired too. A batch older than that (the request has moved on)
+is dropped.
 """
 
 from __future__ import annotations
@@ -110,7 +117,7 @@ class StageRuntime:
                       "reconfigures": 0, "stale_rejected": 0, "stale_dropped": 0,
                       "sends_abandoned": 0, "checkpoints_sent": 0, "checkpoint_bytes": 0,
                       "checkpoint_failures": 0, "checkpoint_resends": 0, "restored_tokens": 0,
-                      "checkpoints_stored": 0, "checkpoints_refused": 0}
+                      "checkpoints_stored": 0, "checkpoints_refused": 0, "repeats": 0}
 
     @property
     def epoch(self) -> int:
@@ -361,6 +368,8 @@ class StageRuntime:
                 self.stats["stale_dropped"] += 1
                 continue  # reconfigured while queued
             slots = [Slot(s.request_id, s.step, s.num_tokens, s.kv_length) for s in item.slots]
+            if not self._prepare_repeat(item.batch_id, slots):
+                continue
             start = time.perf_counter()
             try:
                 if route.is_first:
@@ -376,6 +385,29 @@ class StageRuntime:
             self.stats["compute_s"] += time.perf_counter() - start
             self._out.put((route, item, out))
             self._checkpoint(slots)
+
+    def _prepare_repeat(self, batch_id: int, slots: list[Slot]) -> bool:
+        """If this batch was applied already, cut the KV back so it can run again.
+        Returns False for a batch that no longer fits the cache (dropped)."""
+        cache = self.model.cache
+        repeat = False
+        for s in slots:
+            have = cache.length(s.request_id) if s.request_id in cache else 0
+            if not s.kv_length or have == s.kv_length:
+                continue                       # a prefill restarts anyway; or fresh
+            if have == s.kv_length + s.num_tokens:
+                repeat = True
+                continue
+            self.stats["stale_dropped"] += 1
+            log.warning("batch %d: %s holds %d KV positions, batch expects %d; dropped",
+                        batch_id, s.request_id, have, s.kv_length)
+            return False
+        if repeat:
+            for s in slots:
+                if s.kv_length and cache.length(s.request_id) > s.kv_length:
+                    cache.truncate(s.request_id, s.kv_length)
+            self.stats["repeats"] += 1
+        return True
 
     def _checkpoint(self, slots: list[Slot]) -> None:
         """Hand the not yet checkpointed KV of every request at a k-th step over."""
@@ -535,8 +567,9 @@ class StageRuntime:
                     method = self._stub(route.next_hop, pb_grpc.StageStub, batch.epoch).Forward
                 ack = self._call(method, msg, batch.epoch)
                 if ack is not None and not ack.accepted:
-                    log.warning("batch %d (epoch %d) refused downstream: %s", batch.batch_id,
-                                batch.epoch, ack.reason)
+                    (log.debug if ack.reason.startswith("duplicate") else log.warning)(
+                        "batch %d (epoch %d) refused downstream: %s", batch.batch_id,
+                        batch.epoch, ack.reason)
             except grpc.RpcError as e:
                 self.stats["errors"] += 1
                 log.warning("could not send batch %d downstream: %s", batch.batch_id,

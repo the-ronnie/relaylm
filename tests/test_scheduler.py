@@ -56,10 +56,13 @@ def answer(s, batch, tokens: dict):
 
 
 def events(req):
-    out = []
-    while not req.events.empty():
-        out.append(req.events.get())
-    return out
+    """New events of a request since the last call (what a client stream would get)."""
+    step, ended = getattr(req, "_drained", (0, False))
+    if ended:
+        return []
+    evs, done = Scheduler.request_events(req, step)
+    req._drained = (max([e.step for e in evs if e.step], default=step), done)
+    return evs
 
 
 @pytest.fixture
@@ -167,7 +170,7 @@ def test_refused_batch_asks_for_recovery_and_request_keeps_running(stop_after):
     pipe.wait_batches(1)
     assert lost.wait(2)
     time.sleep(0.05)
-    assert r.events.empty() and r.state.value == "running"
+    assert events(r) == [] and r.state.value == "running"
     assert len(pipe.batches) == 1          # the group waits for the recovery
 
 

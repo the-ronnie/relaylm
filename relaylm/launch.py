@@ -10,8 +10,13 @@ starts then. With --check, the exit code is 0 only if every worker is still aliv
 the run ends.
 
 With --restart, a worker that exits (killed, crashed, or fenced by the coordinator) is
-started again; it registers as a new incarnation and becomes a spare. Process ids are
-kept in <log-dir>/pids.json for the fault tools (python -m relaylm.faults).
+started again; it registers as a new incarnation and becomes a spare (strategy B restores
+its checkpoints, strategy C makes it the new standby). With a write-ahead log (--wal or
+[coordinator] wal) the coordinator is restarted too and carries on from the log. Process
+ids are kept in <log-dir>/pids.json for the fault tools (python -m relaylm.faults).
+
+A config with a [proxy] section also starts the delay/drop proxy (relaylm/proxy.py);
+its per-method counts go to <log-dir>/proxy_stats.json.
 
 GPU assignment: a worker's `gpu` is an index into the GPUs this launcher can see. If
 CUDA_VISIBLE_DEVICES is already set (SLURM does this), the index picks from that list.
@@ -94,10 +99,16 @@ class Cluster:
 
     def __init__(self, config_path: str | Path, log_dir: str | Path | None = None,
                  microbatches: int | None = None, quiet: bool = False,
-                 restart: bool = False, restart_delay_s: float = 0.5):
+                 restart: bool = False, restart_delay_s: float = 0.5,
+                 strategy: str | None = None, checkpoint_interval: int | None = None,
+                 wal: str | None = None):
         self.config_path = str(Path(config_path).resolve())
-        self.config = cfg.with_overrides(cfg.load(self.config_path), microbatches)
+        self.config = cfg.with_overrides(cfg.load(self.config_path), microbatches,
+                                         strategy, checkpoint_interval)
         self.microbatches = microbatches
+        self.strategy = strategy
+        self.checkpoint_interval = checkpoint_interval
+        self.wal = wal if wal is not None else self.config.coordinator.wal
         self.log_dir = Path(log_dir or f"logs/{datetime.now():%Y%m%d-%H%M%S}")
         self.quiet = quiet
         self.restart = restart
@@ -119,7 +130,19 @@ class Cluster:
         coord = [sys.executable, "-m", "relaylm.coordinator.server", "--config", self.config_path]
         if self.microbatches is not None:
             coord += ["--microbatches", str(self.microbatches)]
-        commands = [("coordinator", coord, dict(os.environ))]
+        if self.strategy is not None:
+            coord += ["--strategy", self.strategy]
+        if self.checkpoint_interval is not None:
+            coord += ["--checkpoint-interval", str(self.checkpoint_interval)]
+        if self.wal:
+            coord += ["--wal", str(self.wal)]
+        commands = []
+        if self.config.proxy.targets:
+            commands.append(("proxy", [sys.executable, "-m", "relaylm.proxy", "--config",
+                                       self.config_path, "--stats",
+                                       str(self.log_dir / "proxy_stats.json")],
+                             dict(os.environ, CUDA_VISIBLE_DEVICES="")))
+        commands.append(("coordinator", coord, dict(os.environ)))
         for w in self.config.workers:
             commands.append((w.id, [sys.executable, "-m", "relaylm.stage.server",
                                     "--config", self.config_path, "--worker", w.id],
@@ -154,7 +177,8 @@ class Cluster:
     def _supervise(self) -> None:
         while not self._stopping.wait(0.2):
             for name, proc in list(self.procs.items()):
-                if name == "coordinator" or proc.poll() is None:
+                if proc.poll() is None or name == "proxy" \
+                        or (name == "coordinator" and not self.wal):
                     continue
                 if self._stopping.wait(self.restart_delay_s):
                     return
@@ -182,7 +206,10 @@ class Cluster:
         except grpc.RpcError:
             return False
         alive = {w.worker_id for w in status.workers if w.state == "alive"}
-        return status.epoch >= 1 and all(w.id in alive for w in self.config.workers)
+        if status.epoch < 1 or not all(w.id in alive for w in self.config.workers):
+            return False
+        # Strategy C: wait until the standby is armed, so runs start in a steady state.
+        return self.config.recovery.strategy != "C" or bool(status.standby)
 
     def wait_ready(self, timeout_s: float = 300, stop=lambda: False) -> tuple[bool, list[str]]:
         """Returns (ready, crashed process names)."""
@@ -238,9 +265,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log-dir", default=None)
     parser.add_argument("--restart", action="store_true",
                         help="restart workers that exit (they rejoin as spares)")
+    parser.add_argument("--strategy", choices=cfg.STRATEGIES, default=None,
+                        help="override [recovery] strategy")
+    parser.add_argument("--checkpoint-interval", type=int, default=None)
+    parser.add_argument("--wal", default=None, help="coordinator write-ahead log path")
     args = parser.parse_args(argv)
 
-    cluster = Cluster(args.config, args.log_dir, args.microbatches, restart=args.restart)
+    cluster = Cluster(args.config, args.log_dir, args.microbatches, restart=args.restart,
+                      strategy=args.strategy, checkpoint_interval=args.checkpoint_interval,
+                      wal=args.wal)
     stop = False
 
     def request_stop(signum, frame):
@@ -257,8 +290,11 @@ def main(argv: list[str] | None = None) -> int:
         if ready:
             deadline = time.monotonic() + args.duration if args.duration else None
             while not stop and (deadline is None or time.monotonic() < deadline):
-                crashed = cluster.exited() if not args.restart else \
-                    [n for n in cluster.exited() if n == "coordinator"]
+                if not args.restart:
+                    crashed = cluster.exited()
+                else:      # the supervisor restarts workers (and a coordinator with a log)
+                    crashed = [n for n in cluster.exited()
+                               if n == "proxy" or (n == "coordinator" and not cluster.wal)]
                 if crashed:
                     break
                 time.sleep(0.2)

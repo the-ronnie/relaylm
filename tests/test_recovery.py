@@ -22,6 +22,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from relaylm.channels import channel  # noqa: E402
 from relaylm.client import generate  # noqa: E402
 from relaylm.coordinator.server import Coordinator  # noqa: E402
 from relaylm.reference import greedy_generate as hf_generate  # noqa: E402
@@ -47,10 +48,11 @@ def wait_for(predicate, timeout=10.0):
 
 class LocalCluster:
     def __init__(self, tiny_ckpt, microbatches=0, step_timeout=30.0, replay="exact",
-                 skip=(), lease=0.6, margin=0.2, recovery=None):
-        self.config = make_config(tiny_ckpt, heartbeat=0.1, lease=lease, margin=margin,
-                                  microbatches=microbatches, step_timeout=step_timeout,
-                                  replay=replay, max_new_tokens=MAX_NEW, recovery=recovery)
+                 skip=(), lease=0.6, margin=0.2, recovery=None, config=None, **extra):
+        self.config = config or make_config(
+            tiny_ckpt, heartbeat=0.1, lease=lease, margin=margin, microbatches=microbatches,
+            step_timeout=step_timeout, replay=replay, max_new_tokens=MAX_NEW,
+            recovery=recovery, **extra)
         self.coordinator = Coordinator(self.config)
         self.coordinator.start()
         self.workers = {}
@@ -58,8 +60,16 @@ class LocalCluster:
             if w.id not in skip:
                 self.start_worker(w.id)
         assert self.coordinator.ready.wait(timeout=20), "pipeline never configured"
-        self.channel = grpc.insecure_channel(self.config.coordinator.address)
+        self.channel = channel(self.config.coordinator.address)   # reconnects quickly
         self.stub = pb_grpc.CoordinatorStub(self.channel)
+
+    def restart_coordinator(self, crash=True, down_s=0.0):
+        """Stop the coordinator (like kill -9 with crash=True) and start a new one."""
+        self.coordinator.stop(grace=0, crash=crash)
+        time.sleep(down_s)
+        self.coordinator = Coordinator(self.config)
+        self.coordinator.start()
+        return self.coordinator
 
     def start_worker(self, worker_id):
         w = Worker(self.config, worker_id, gpu_name="cpu")

@@ -21,9 +21,9 @@ PROMPTS = [[5, 17, 42, 9, 77, 3], [1], [99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 
            [10, 20, 30], [64, 65]]
 
 
-def start_cluster(tiny_ckpt, microbatches=0):
+def start_cluster(tiny_ckpt, microbatches=0, **kw):
     config = make_config(tiny_ckpt, heartbeat=0.1, lease=1.0, margin=0.3,
-                         microbatches=microbatches)
+                         microbatches=microbatches, **kw)
     coordinator = Coordinator(config)
     coordinator.start()
     workers = [Worker(config, w.id, gpu_name="cpu") for w in config.workers]
@@ -85,16 +85,45 @@ def test_concurrent_requests_all_complete_in_order(cluster, hf):
     assert all(len(m.cache) == 0 for m in stage_models(workers))
 
 
-def test_client_disconnect_cancels_request(tiny_ckpt):
-    coordinator, workers, channel, stub = start_cluster(tiny_ckpt)
+def test_client_disconnect_cancels_request_after_the_grace_period(tiny_ckpt):
+    coordinator, workers, channel, stub = start_cluster(
+        tiny_ckpt, coordinator={"resume_grace_s": 0.3})
     try:
-        call = stub.Submit(pb.SubmitRequest(prompt_token_ids=[1, 2, 3], max_new_tokens=400))
+        call = stub.Submit(pb.SubmitRequest(client_request_id="r1", prompt_token_ids=[1, 2, 3],
+                                            max_new_tokens=400))
         next(call)          # first token arrived
         call.cancel()
         deadline = time.time() + 5
         while coordinator.scheduler.stats["finished"] < 1 and time.time() < deadline:
             time.sleep(0.05)
-        assert coordinator.scheduler.stats["finished"] == 1
+        r = coordinator.scheduler.get("r1")
+        assert r.finish_reason == "cancelled" and len(r.generated) < 400
+    finally:
+        stop_cluster(coordinator, workers, channel)
+
+
+def test_dropped_stream_resumes_from_any_step(tiny_ckpt, hf):
+    coordinator, workers, channel, stub = start_cluster(tiny_ckpt)
+    try:
+        prompt = PROMPTS[0]
+        expected = hf_generate(hf, prompt, 40, {TINY_EOS})[0]
+        call = stub.Submit(pb.SubmitRequest(client_request_id="r2", prompt_token_ids=prompt,
+                                            max_new_tokens=40))
+        first = [next(call).token_id for _ in range(5)]
+        call.cancel()                                     # the client's connection drops
+        resumed = list(stub.Submit(pb.SubmitRequest(client_request_id="r2",
+                                                    resume_from_step=5)))
+        assert [e.step for e in resumed if e.step] == list(range(6, 41))   # no gaps, no repeats
+        assert first + [e.token_id for e in resumed if e.step] == expected
+        assert resumed[-1].finished and resumed[-1].finish_reason == "length"
+        again = list(stub.Submit(pb.SubmitRequest(client_request_id="r2", resume_from_step=38)))
+        assert [e.token_id for e in again] == expected[38:]   # finished: replayed from history
+        with pytest.raises(grpc.RpcError) as e:
+            list(stub.Submit(pb.SubmitRequest(client_request_id="r2", prompt_token_ids=[9])))
+        assert e.value.code() == grpc.StatusCode.ALREADY_EXISTS
+        with pytest.raises(grpc.RpcError) as e:
+            list(stub.Submit(pb.SubmitRequest(client_request_id="nope", resume_from_step=3)))
+        assert e.value.code() == grpc.StatusCode.NOT_FOUND
     finally:
         stop_cluster(coordinator, workers, channel)
 

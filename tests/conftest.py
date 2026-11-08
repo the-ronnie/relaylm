@@ -16,7 +16,8 @@ def free_port() -> int:
 
 def config_dict(model: str, heartbeat=0.05, lease=0.3, margin=0.1, ports=None,
                 microbatches=0, num_layers=TINY_LAYERS, replay="exact",
-                step_timeout=30.0, max_new_tokens=16, recovery=None) -> dict:
+                step_timeout=30.0, max_new_tokens=16, recovery=None, coordinator=None,
+                timing=None, proxy=None) -> dict:
     """3 stages plus standby on localhost, fast timing so tests finish quickly."""
     ports = ports or [free_port() for _ in range(5)]
     cuts = [0, num_layers // 3, 2 * num_layers // 3, num_layers]
@@ -30,12 +31,14 @@ def config_dict(model: str, heartbeat=0.05, lease=0.3, margin=0.1, ports=None,
     return {
         "model": {"name": str(model)},
         "timing": {"heartbeat_interval_s": heartbeat, "lease_s": lease,
-                   "safety_margin_s": margin, "step_timeout_s": step_timeout},
+                   "safety_margin_s": margin, "step_timeout_s": step_timeout,
+                   **(timing or {})},
         "scheduler": {"microbatches": microbatches, "max_new_tokens": max_new_tokens,
                       "replay": replay},
         "recovery": dict(recovery or {}),
-        "coordinator": {"host": "localhost", "port": ports[0]},
+        "coordinator": {"host": "localhost", "port": ports[0], **(coordinator or {})},
         "workers": workers,
+        **({"proxy": dict(proxy)} if proxy else {}),
     }
 
 
@@ -54,7 +57,9 @@ def to_toml(data: dict) -> str:
         return str(v)
 
     out = []
-    for section in ("model", "timing", "scheduler", "recovery", "coordinator"):
+    for section in ("model", "timing", "scheduler", "recovery", "coordinator", "proxy"):
+        if section not in data:
+            continue
         out.append(f"[{section}]")
         out += [f"{k} = {val(v)}" for k, v in data[section].items()]
         out.append("")

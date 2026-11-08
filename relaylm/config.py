@@ -36,6 +36,10 @@ class Timing:
     step_timeout_s: float = 30.0
     # How long a stage may take to apply Reconfigure, including a spare loading weights.
     reconfigure_timeout_s: float = 120.0
+    # A micro-batch with no result after this long is sent again (same epoch and batch id;
+    # stages make a repeat harmless). Covers lost messages without a reconfiguration.
+    # 0 = never.
+    retry_after_s: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -73,12 +77,36 @@ class RecoveryConfig:
 
 
 @dataclass(frozen=True)
+class ProxyConfig:
+    # Processes ("coordinator" or worker ids) whose incoming calls pass a delay/drop
+    # proxy listening on their port + port_offset (see relaylm/proxy.py).
+    targets: tuple[str, ...] = ()
+    port_offset: int = 1000
+    delay_ms: float = 0.0
+    jitter_ms: float = 0.0
+    drop: float = 0.0                  # probability that a call is lost
+    methods: tuple[str, ...] = ("Forward", "ReportTokens")   # calls that get faults
+    seed: int = 0
+
+
+@dataclass(frozen=True)
 class CoordinatorConfig:
     host: str
     port: int
+    # Write-ahead log; "" = none (a coordinator restart then loses every request).
+    wal: str = ""
+    # A request whose client stream ended keeps running this long, so the client can
+    # come back (resume_from_step); then it is cancelled.
+    resume_grace_s: float = 10.0
+    proxy_port: int | None = None      # others connect here when behind the proxy
 
     @property
     def address(self) -> str:
+        """Where other processes reach it (the proxy, if it has one)."""
+        return f"{self.host}:{self.proxy_port or self.port}"
+
+    @property
+    def direct_address(self) -> str:
         return f"{self.host}:{self.port}"
 
 
@@ -90,9 +118,15 @@ class WorkerConfig:
     port: int
     gpu: int | None = None
     layers: tuple[int, int] | None = None  # [start, end); None for the standby
+    proxy_port: int | None = None          # others connect here when behind the proxy
 
     @property
     def address(self) -> str:
+        """Where other processes reach it (the proxy, if it has one)."""
+        return f"{self.host}:{self.proxy_port or self.port}"
+
+    @property
+    def direct_address(self) -> str:
         return f"{self.host}:{self.port}"
 
 
@@ -104,6 +138,7 @@ class ClusterConfig:
     workers: tuple[WorkerConfig, ...]
     scheduler: SchedulerConfig = SchedulerConfig()
     recovery: RecoveryConfig = RecoveryConfig()
+    proxy: ProxyConfig = ProxyConfig()
     source: Path | None = None
 
     @property
@@ -148,8 +183,17 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
         timing = Timing(**data.get("timing", {}))
         scheduler = SchedulerConfig(**data.get("scheduler", {}))
         recovery = RecoveryConfig(**data.get("recovery", {}))
+        px = dict(data.get("proxy", {}))
+        for key in ("targets", "methods"):
+            if key in px:
+                px[key] = tuple(px[key])
+        proxy = ProxyConfig(**px)
         c = data["coordinator"]
-        coordinator = CoordinatorConfig(host=_host(c["host"]), port=int(c["port"]))
+        coordinator = CoordinatorConfig(
+            host=_host(c["host"]), port=int(c["port"]), wal=c.get("wal", ""),
+            resume_grace_s=float(c.get("resume_grace_s", 10.0)),
+            proxy_port=int(c["port"]) + proxy.port_offset
+            if "coordinator" in proxy.targets else None)
         workers = tuple(
             WorkerConfig(
                 id=w["id"],
@@ -158,13 +202,16 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
                 port=int(w["port"]),
                 gpu=w.get("gpu"),
                 layers=tuple(w["layers"]) if "layers" in w else None,
+                proxy_port=int(w["port"]) + proxy.port_offset
+                if w["id"] in proxy.targets else None,
             )
             for w in data["workers"]
         )
     except (KeyError, TypeError) as e:
         raise ConfigError(f"malformed config: {e}") from e
 
-    config = ClusterConfig(model, timing, coordinator, workers, scheduler, recovery, source)
+    config = ClusterConfig(model, timing, coordinator, workers, scheduler, recovery, proxy,
+                           source)
     validate(config)
     return config
 
@@ -208,6 +255,8 @@ def validate(config: ClusterConfig) -> None:
         raise ConfigError("timing values must be positive")
     if t.lease_s < 2 * t.heartbeat_interval_s:
         raise ConfigError("lease_s must cover at least two heartbeat intervals")
+    if t.retry_after_s < 0 or config.coordinator.resume_grace_s < 0:
+        raise ConfigError("retry_after_s and resume_grace_s must be >= 0")
     if t.step_timeout_s <= t.lease_s + t.safety_margin_s or t.reconfigure_timeout_s <= 0:
         raise ConfigError("step_timeout_s must be longer than lease_s + safety_margin_s, "
                           "so leases catch crashes first")
@@ -215,9 +264,17 @@ def validate(config: ClusterConfig) -> None:
     ids = [w.id for w in config.workers]
     if len(set(ids)) != len(ids):
         raise ConfigError("worker ids must be unique")
-    endpoints = [w.address for w in config.workers] + [config.coordinator.address]
+    c = config.coordinator
+    endpoints = [w.direct_address for w in config.workers] + [c.direct_address]
+    endpoints += [x.address for x in (*config.workers, c) if x.proxy_port]
     if len(set(endpoints)) != len(endpoints):
-        raise ConfigError("every process needs its own host:port")
+        raise ConfigError("every process (and proxy) needs its own host:port")
+    px = config.proxy
+    unknown = set(px.targets) - set(ids) - {"coordinator"}
+    if unknown:
+        raise ConfigError(f"proxy targets {sorted(unknown)} are not in the config")
+    if not 0 <= px.drop < 1 or px.delay_ms < 0 or px.jitter_ms < 0:
+        raise ConfigError("proxy drop must be in [0, 1), delays >= 0")
 
     for w in config.workers:
         if w.role not in ROLES:

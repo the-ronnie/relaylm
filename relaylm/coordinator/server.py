@@ -38,6 +38,14 @@ Epochs keep the system safe; leases only detect failures. A worker declared fail
 never reconfigured again, and its heartbeats are rejected, so it exits and can rejoin as
 a new incarnation. Leases are checked even while a Reconfigure is outstanding, so a
 worker that dies or freezes during a recovery is noticed on time.
+
+Coordinator restart (with a write-ahead log, see wal.py). Every epoch is logged before it
+is sent, every request before its stream starts, every token before a client sees it.
+A restarted coordinator reads the log, waits one full lease (lease + margin) so every
+live worker has re-registered, then recovers like after a failure, starting from the
+last installed pipeline: stages still running the same incarnation keep their KV, so
+requests continue where the log says they were. Clients reconnect with their request id
+and resume_from_step and get exactly the tokens they are missing.
 """
 
 from __future__ import annotations
@@ -58,6 +66,7 @@ from relaylm import config as cfg
 from relaylm.channels import SERVER_OPTIONS, channel
 from relaylm import log as relaylog
 from relaylm.coordinator.membership import HeartbeatOutcome, Member, Membership, WorkerState
+from relaylm.coordinator import wal as wal_mod
 from relaylm.coordinator.scheduler import Replay, Request, Scheduler, SchedulerSettings
 from relaylm.model.spec import ModelSpec, resolve_model_dir
 from relaylm.rpc import relaylm_pb2 as pb
@@ -188,48 +197,66 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
             ],
             pipeline=[p.worker_id for p in c.pipeline],
             recoveries=[r.to_proto() for r in list(c.recoveries)],
-            counters={k: int(v) for k, v in {**c.scheduler.stats, **c.stats}.items()},
+            counters={k: int(v) for k, v in {
+                **c.scheduler.stats, **c.stats,
+                **({f"wal_{k}": v * 1000 if k.endswith("_s") else v
+                    for k, v in c.wal.stats.items()} if c.wal else {})}.items()},
             standby=target.worker_id if target else "",
             strategy=c.strategy, run_id=c.run_id,
         )
 
     def Submit(self, request, context):
+        """Start a request, or attach to one with the same client_request_id (running or
+        finished) and stream its tokens after resume_from_step."""
         c = self.c
-        if request.resume_from_step:
-            context.abort(grpc.StatusCode.UNIMPLEMENTED, "stream resume is added in Phase 3")
         if not c.ready.wait(timeout=60):
             context.abort(grpc.StatusCode.UNAVAILABLE, "pipeline is not configured yet")
+        rid = request.client_request_id
+        ids = None
         if request.prompt_token_ids:
             ids = list(request.prompt_token_ids)
         elif request.prompt and c.tokenizer is not None:
             ids = c.tokenizer(request.prompt).input_ids
-        else:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
-                          "send prompt_token_ids (this model has no tokenizer)"
-                          if request.prompt else "empty prompt")
-        req = Request(id=request.client_request_id or uuid.uuid4().hex[:12], prompt_ids=ids,
-                      max_new_tokens=request.max_new_tokens
-                      or c.config.scheduler.max_new_tokens)
-        try:
-            c.scheduler.submit(req)
-        except KeyError as e:
-            context.abort(grpc.StatusCode.ALREADY_EXISTS, str(e))
-        except ValueError as e:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        context.add_callback(lambda: c.scheduler.cancel(req.id))
-
-        detok = Detokenizer(c.tokenizer)
-        while True:
+        req = c.scheduler.get(rid) if rid else None
+        if req is None:
+            if request.resume_from_step:
+                context.abort(grpc.StatusCode.NOT_FOUND,
+                              f"no request {rid!r}; submit it again from step 0")
+            if ids is None:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                              "send prompt_token_ids (this model has no tokenizer)"
+                              if request.prompt else "empty prompt")
+            req = Request(id=rid or uuid.uuid4().hex[:12], prompt_ids=ids,
+                          max_new_tokens=request.max_new_tokens
+                          or c.config.scheduler.max_new_tokens)
             try:
-                event = req.events.get(timeout=1.0)
-            except queue.Empty:
-                if not context.is_active():
+                c.scheduler.check(req)
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            req = c.accept(req)
+        elif ids is not None and ids != req.prompt_ids:
+            context.abort(grpc.StatusCode.ALREADY_EXISTS,
+                          f"request {rid!r} exists with a different prompt")
+
+        c.attach(req.id)
+        context.add_callback(lambda: c.detach(req.id))
+        step = min(request.resume_from_step, len(req.generated))
+        detok = Detokenizer(c.tokenizer)
+        for t in req.generated[:step]:
+            detok.add(t)                   # so the next pieces decode in context
+        while True:
+            events, done = c.scheduler.events_since(req.id, step)
+            for event in events:
+                if event.step:             # carries a token
+                    event.text = detok.add(event.token_id)
+                    step = event.step
+                yield event
+                if event.finished:
                     return
-                continue
-            if event.step:  # carries a token
-                event.text = detok.add(event.token_id)
-            yield event
-            if event.finished:
+            if done:
+                return
+            c.scheduler.wait(req.id, step, timeout=1.0)
+            if not context.is_active():
                 return
 
     def ReportTokens(self, request, context):
@@ -243,13 +270,17 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
 
 class Coordinator:
     def __init__(self, config: cfg.ClusterConfig, port: int | None = None,
-                 clock=time.monotonic, load_tokenizer: bool = True):
+                 clock=time.monotonic, load_tokenizer: bool = True, wal: str | None = None):
         t = config.timing
         self.config = config
         self.strategy = config.recovery.strategy
         self.membership = Membership(t.lease_s, t.safety_margin_s, clock)
         self.ready = threading.Event()     # set once the first epoch is installed
         self.run_id = uuid.uuid4().hex[:12]   # checkpoints of other runs are never restored
+        wal_path = config.coordinator.wal if wal is None else wal
+        logged = wal_mod.load(wal_path) if wal_path else wal_mod.LogState()
+        self.wal = wal_mod.WriteAheadLog(wal_path) if wal_path else None
+        self.restarted = not logged.empty
 
         model_dir = resolve_model_dir(config.model.name, config.model.revision, weights=False)
         self.spec = ModelSpec.from_dir(model_dir)
@@ -263,9 +294,10 @@ class Coordinator:
         s = config.scheduler
         self.scheduler = Scheduler(
             SchedulerSettings(config.microbatches, s.max_batch_requests, s.max_batch_tokens,
-                              s.max_new_tokens, self.spec.max_positions, s.replay),
+                              s.max_new_tokens, self.spec.max_positions, s.replay,
+                              t.retry_after_s),
             eos, send=self._send_to_first_stage, release=self._queue_release, clock=clock,
-            on_lost=self.declare_broken,
+            on_lost=self.declare_broken, log_record=self.wal.append if self.wal else None,
         )
 
         # The promoted spare keeps the failed stage's layer range: no re-balancing.
@@ -281,6 +313,13 @@ class Coordinator:
         self._excluded: dict[str, int] = {}   # spare -> incarnation that failed Reconfigure
         self._bad_targets: dict[str, int] = {}   # worker -> incarnation that refused standby
         self._wake = threading.Event()
+        self._watchers: dict[str, int] = {}     # request -> client streams attached
+        self._watch_lock = threading.Lock()
+        self._started_at = self.membership.now()
+        if self.restarted:
+            self._load(logged)
+        elif self.wal is not None:
+            self.wal.append_sync({"t": "run", "run_id": self.run_id})
 
         self._channels: dict[str, grpc.Channel] = {}
         self._channels_lock = threading.Lock()
@@ -315,7 +354,10 @@ class Coordinator:
                  if self.strategy != "A" else "")
         return self.port
 
-    def stop(self, grace: float = 1.0) -> None:
+    def stop(self, grace: float = 1.0, crash: bool = False) -> None:
+        """Shut down. crash=True drops log records not yet written, like kill -9 (tests)."""
+        if crash and self.wal is not None:
+            self.wal.abandon()
         self._stop.set()
         self._wake.set()
         self.scheduler.stop()
@@ -324,12 +366,82 @@ class Coordinator:
             channels, self._channels = list(self._channels.values()), {}
         for ch in channels:
             ch.close()
+        if self.wal is not None:
+            self.wal.close()
 
     def wait(self) -> None:
         self._server.wait_for_termination()
 
     def wake(self) -> None:
         self._wake.set()
+
+    # -------------------------------------------------------------- requests and the log
+
+    def accept(self, req: Request) -> Request:
+        """Log a new request (durably), then queue it. Returns the request to follow,
+        which is an existing one if a client raced us with the same id."""
+        if self.wal is not None:
+            self.wal.append_sync({"t": "submit", "id": req.id, "prompt": req.prompt_ids,
+                                  "max_new": req.max_new_tokens})
+        try:
+            self.scheduler.submit(req)
+            return req
+        except KeyError:
+            return self.scheduler.get(req.id)
+
+    def attach(self, request_id: str) -> None:
+        with self._watch_lock:
+            self._watchers[request_id] = self._watchers.get(request_id, 0) + 1
+
+    def detach(self, request_id: str) -> None:
+        """A client stream ended. If nobody comes back within resume_grace_s, cancel."""
+        with self._watch_lock:
+            n = self._watchers.get(request_id, 0) - 1
+            if n > 0:
+                self._watchers[request_id] = n
+                return
+            self._watchers.pop(request_id, None)
+        self._cancel_later(request_id)
+
+    def _cancel_later(self, request_id: str) -> None:
+        grace = self.config.coordinator.resume_grace_s
+
+        def maybe_cancel():
+            with self._watch_lock:
+                if self._watchers.get(request_id):
+                    return
+            self.scheduler.cancel(request_id)
+
+        if grace <= 0:
+            maybe_cancel()
+            return
+        timer = threading.Timer(grace, maybe_cancel)
+        timer.daemon = True
+        timer.start()
+
+    def _load(self, logged: "wal_mod.LogState") -> None:
+        """Carry on from the write-ahead log of a coordinator that stopped."""
+        self.run_id = logged.run_id
+        self._epoch_counter = logged.max_epoch
+        if logged.pipeline:
+            self.pipeline = [Placement(w, (a, b), inc) for w, a, b, inc in logged.pipeline]
+        if logged.standby:
+            self.target = Placement(logged.standby[0], (0, 0), logged.standby[1])
+        running, finished = [], []
+        for r in logged.requests.values():
+            req = Request(r.id, r.prompt, r.max_new, generated=list(r.generated))
+            if r.finished:
+                req.finish_reason, req.error = r.reason, r.error
+                finished.append(req)
+            else:
+                running.append(req)
+        self.scheduler.restore_requests(running, finished)
+        for req in running:
+            self._cancel_later(req.id)     # unless its client comes back
+        log.warning("restarted from the log (%d records): run %s, epoch %d, pipeline %s, "
+                    "%d running and %d finished requests", logged.records, self.run_id,
+                    logged.installed_epoch, self._describe(self.pipeline), len(running),
+                    len(finished))
 
     # -------------------------------------------------------------- failure handling
 
@@ -377,7 +489,14 @@ class Coordinator:
             self._check_leases()
             now = self.membership.now()
             if not self.ready.is_set():
-                if now >= self._retry_at:
+                if self.restarted and any(p.incarnation for p in self.pipeline):
+                    # Wait one full lease so every live worker has re-registered, then
+                    # recover from the logged pipeline (correction 6 of the plan).
+                    t = self.config.timing
+                    if now - self._started_at >= t.lease_s + t.safety_margin_s:
+                        self.ready.set()
+                        self.declare_broken("coordinator restarted")
+                elif now >= self._retry_at:
                     self._configure_initial()
                 continue
             age = self.scheduler.oldest_inflight_age()
@@ -398,10 +517,22 @@ class Coordinator:
             if self.serving(m.worker_id):
                 self.declare_broken(f"{m.worker_id} lease expired", detect_s=age)
 
-    def _next_epoch(self) -> int:
+    def _next_epoch(self, pipeline: list[Placement], target: Placement | None) -> int:
+        """A new epoch number, logged durably before anyone is told about it."""
         with self._lock:
             self._epoch_counter = max(self._epoch_counter, self.membership.epoch) + 1
-            return self._epoch_counter
+            epoch = self._epoch_counter
+        if self.wal is not None:
+            self.wal.append_sync({
+                "t": "epoch", "epoch": epoch,
+                "pipeline": [[p.worker_id, p.layers[0], p.layers[1], p.incarnation]
+                             for p in pipeline],
+                "standby": [target.worker_id, target.incarnation] if target else None})
+        return epoch
+
+    def _log_installed(self, epoch: int) -> None:
+        if self.wal is not None:
+            self.wal.append({"t": "ok", "epoch": epoch})
 
     def _alive(self) -> dict[str, Member]:
         _, members = self.membership.snapshot()
@@ -420,13 +551,14 @@ class Coordinator:
         pipeline = [Placement(p.worker_id, p.layers, alive[p.worker_id].incarnation)
                     for p in self.pipeline]
         target = self._pick_target(pipeline, alive)
-        epoch = self._next_epoch()
+        epoch = self._next_epoch(pipeline, target)
         ok, _, _, target_ok = self._install(pipeline, epoch, {}, set(), target)
         with self._lock:
             self._installing = []
         if not ok:
             self._backoff()
             return
+        self._log_installed(epoch)
         with self._lock:
             self.pipeline = pipeline
             self.target = target if target_ok else None
@@ -574,7 +706,7 @@ class Coordinator:
             caps = breakage.caps.setdefault((p.worker_id, p.incarnation), {})
             for rid, n in keep.items():
                 caps[rid] = min(caps.get(rid, n), n)
-        epoch = self._next_epoch()
+        epoch = self._next_epoch(new, target)
         started = self.membership.now()
         ok, bad, kv_refused, target_ok = self._install(new, epoch, keep, restore, target)
         if not ok:
@@ -600,6 +732,7 @@ class Coordinator:
 
         now = self.membership.now()
         breakage.install_s += now - started
+        self._log_installed(epoch)
         with self._lock:
             self.pipeline = new
             self.target = target if target_ok else None
@@ -798,13 +931,15 @@ def main(argv: list[str] | None = None) -> None:
                         help="override [recovery] strategy")
     parser.add_argument("--checkpoint-interval", type=int, default=None,
                         help="override [recovery] checkpoint_interval")
+    parser.add_argument("--wal", default=None,
+                        help="write-ahead log path (overrides [coordinator] wal)")
     args = parser.parse_args(argv)
 
     relaylog.setup("coordinator")
     config = cfg.with_overrides(cfg.load(args.config), microbatches=args.microbatches,
                                 strategy=args.strategy,
                                 checkpoint_interval=args.checkpoint_interval)
-    coordinator = Coordinator(config)
+    coordinator = Coordinator(config, wal=args.wal)
     coordinator.start()
 
     def shutdown(signum, frame):
