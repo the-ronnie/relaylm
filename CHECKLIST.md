@@ -80,5 +80,5 @@ Findings:
 - [ ] Confirm the hard submission date (plan assumes Nov 29)
 - [ ] Confirm whether any Project 38 code exists
 - [ ] Book two-node allocation for Nov 22–26
-- [ ] Decide standby GPU type and node
-- [ ] Decide behaviour after the standby is promoted (fall back to A, or new standby) — Phase 2 behaviour: a restarted worker rejoins as a spare (launcher `--restart`) and the next failure uses it; with no spare the coordinator waits. Still open for strategy C: which worker becomes the new standby
+- [x] Decide standby GPU type and node — same node and GPU type as the stages (fourth GPU of the node), so a promotion changes neither speed nor rounding
+- [x] Decide behaviour after the standby is promoted (fall back to A, or new standby) — new standby: the next live worker that serves nothing (the crashed stage, restarted by the launcher) is armed with a reconfiguration that keeps all KV; until then the next failure falls back to A, and with no spare at all the coordinator waits
