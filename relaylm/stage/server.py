@@ -171,9 +171,9 @@ class Worker:
                  coordinator_address: str | None = None, gpu_name: str | None = None,
                  load_model: bool = True):
         self.spec = config.worker(worker_id)
-        model, loader, disk, pin = None, None, None, False
+        model, loader, disk, pin, preload, full = None, None, None, False, None, False
         if load_model:
-            loader, detected, model_spec, device = self._make_loader(config)
+            loader, detected, model_spec, device, preload, full = self._make_loader(config)
             gpu_name = gpu_name or detected
             pin = device.type == "cuda"
             if self.spec.role == "stage":
@@ -186,7 +186,8 @@ class Worker:
         elif gpu_name is None:
             gpu_name = pick_device()[1]
         self.runtime = StageRuntime(worker_id, model, loader, disk=disk, pin_memory=pin,
-                                    wire_dtype=config.model.wire_dtype)
+                                    wire_dtype=config.model.wire_dtype, preload=preload,
+                                    full=full)
 
         self._port = self.spec.port if port is None else port
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16),
@@ -214,23 +215,30 @@ class Worker:
         model_dir = resolve_model_dir(config.model.name, config.model.revision)
         spec = ModelSpec.from_dir(model_dir)
 
-        if self.spec.role == "standby" and config.recovery.standby_preload:
+        def everything():
+            """Load every layer; returns a loader that builds any stage from them."""
             import torch
 
-            start = time.perf_counter()
             names = stage_tensor_names(0, spec.num_layers, spec.num_layers,
                                        spec.tie_word_embeddings)
             weights = load_tensors(model_dir, names, torch.float32, device)
+
+            def from_memory(layer_start: int, layer_end: int) -> StageModel:
+                return StageModel(spec, layer_start, layer_end, weights, device)
+            return from_memory
+
+        preload = everything if config.recovery.standby_preload else None
+        if self.spec.role == "standby" and preload is not None:
+            start = time.perf_counter()
+            load = everything()
             log.info("%s preloaded all %d layers on %s in %.1fs", self.spec.id,
                      spec.num_layers, detected, time.perf_counter() - start)
+            return load, detected, spec, device, preload, True
 
-            def load(layer_start: int, layer_end: int) -> StageModel:
-                return StageModel(spec, layer_start, layer_end, weights, device)
-        else:
-            def load(layer_start: int, layer_end: int) -> StageModel:
-                return StageModel.load(model_dir, layer_start, layer_end, device)
+        def load(layer_start: int, layer_end: int) -> StageModel:
+            return StageModel.load(model_dir, layer_start, layer_end, device)
 
-        return load, detected, spec, device
+        return load, detected, spec, device, preload, False
 
     @property
     def fenced(self) -> threading.Event:

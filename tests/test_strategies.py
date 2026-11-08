@@ -63,6 +63,9 @@ def test_restarted_stage_becomes_the_new_standby_and_takes_the_next_failure(make
     assert g.token_ids == reference[tuple(first)]
     c.start_worker("stage1")                              # what the launcher's --restart does
     assert standby_is(c, "stage1")
+    new_standby = c.workers["stage1"].runtime
+    assert wait_for(lambda: new_standby.stats["preloaded"] == 1, timeout=10)
+    assert new_standby.model is None                      # its own stage layers were freed
     armed = c.status().recoveries[-1]
     assert armed.reason == "new standby stage1" and list(armed.replaced) == []
 
@@ -72,7 +75,9 @@ def test_restarted_stage_becomes_the_new_standby_and_takes_the_next_failure(make
     assert g.token_ids == reference[tuple(prompt)]
     status = c.status()
     rec = status.recoveries[-1]
-    assert list(rec.replaced) == ["stage2->stage1"]       # it loads the layers it needs
+    assert list(rec.replaced) == ["stage2->stage1"]
+    assert new_standby.stats["layer_loads"] == 0          # nothing read from disk:
+    assert new_standby.stats["stages_from_memory"] == 1   # built from what it preloaded
     assert list(status.pipeline) == ["stage0", "standby", "stage1"]
     assert rec.kept_tokens >= len(prompt) + 8 and rec.replay_mismatches == 0
     no_fallback(c)

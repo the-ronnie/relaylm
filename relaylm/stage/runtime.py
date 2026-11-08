@@ -19,7 +19,9 @@ replies with how much it holds; if a piece was lost or refused, the next checkpo
 that request starts from there, so the standby's copy never has a hole.
 
 Any worker can act as the standby: it then serves no layers and keeps the checkpoints it
-is sent (in host RAM) until it is promoted or the requests finish.
+is sent (in host RAM) until it is promoted or the requests finish. A worker armed as the
+standby that doesn't hold every layer yet (a restarted stage) loads them in the
+background, so its own promotion loads nothing either.
 
 Repeated micro-batches. The coordinator resends a micro-batch whose result is late (a
 message may have been lost on the way, anywhere in the pipeline). A stage that already
@@ -87,8 +89,13 @@ class CheckpointPlan:
 class StageRuntime:
     def __init__(self, worker_id: str, model: StageModel | None, loader: Loader | None = None,
                  disk: DiskStore | None = None, pin_memory: bool = False,
-                 wire_dtype: str = "float32"):
+                 wire_dtype: str = "float32",
+                 preload: Callable[[], Loader] | None = None, full: bool = False):
         self.worker_id = worker_id
+        # preload() loads every layer and returns a loader that builds a stage from them;
+        # full = that has happened (the configured standby does it at startup).
+        self._preload = preload
+        self._full = full
         self.wire_dtype = wire_dtype          # activations sent downstream
         self.model = model
         self._loader = loader
@@ -124,7 +131,8 @@ class StageRuntime:
                       "sends_abandoned": 0, "checkpoints_sent": 0, "checkpoint_bytes": 0,
                       "checkpoint_failures": 0, "checkpoint_resends": 0, "restored_tokens": 0,
                       "checkpoints_stored": 0, "checkpoints_refused": 0, "repeats": 0,
-                      "messages_sent": 0, "bytes_sent": 0}
+                      "messages_sent": 0, "bytes_sent": 0, "layer_loads": 0,
+                      "stages_from_memory": 0, "preloaded": int(full)}
 
     @property
     def epoch(self) -> int:
@@ -249,6 +257,8 @@ class StageRuntime:
                                  f"asked for [{layers[0]}, {layers[1]})")
             self.model = model = None      # free the old layers before loading new ones
             start = time.perf_counter()
+            # Built from layers already in memory, or read from disk.
+            self.stats["stages_from_memory" if self._full else "layer_loads"] += 1
             try:
                 model = self._loader(*layers)
             except Exception as e:
@@ -332,6 +342,10 @@ class StageRuntime:
             self.ram.clear()                  # serving layers now, not keeping others' KV
 
     def _apply_standby(self, req: pb.ReconfigureRequest) -> pb.Ack:
+        if self._preload is not None and not self._full:
+            # Free the stage's own layers; every layer is loaded next, after the ack.
+            self.model = None
+            self._work.put(("preload", None))
         if self.model is not None:
             self.model.cache.clear()
         with self._lock:
@@ -358,6 +372,9 @@ class StageRuntime:
             if kind == "reconfigure":
                 req, done = item
                 done.set_result(self._apply(req))
+                continue
+            if kind == "preload":
+                self._load_everything()
                 continue
             if kind == "release":
                 for rid in item:
@@ -394,6 +411,19 @@ class StageRuntime:
             self.stats["compute_s"] += time.perf_counter() - start
             self._out.put((route, item, out))
             self._checkpoint(slots)
+
+    def _load_everything(self) -> None:
+        if self._full or self._preload is None:
+            return
+        start = time.perf_counter()
+        try:
+            self._loader = self._preload()
+        except Exception:
+            log.exception("could not load every layer; a promotion will load its range")
+            return
+        self._full = True
+        self.stats["preloaded"] = 1
+        log.info("standby: loaded every layer in %.1fs", time.perf_counter() - start)
 
     def _prepare_repeat(self, batch_id: int, slots: list[Slot]) -> bool:
         """If this batch was applied already, cut the KV back so it can run again.
