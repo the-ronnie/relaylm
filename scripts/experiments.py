@@ -471,7 +471,8 @@ def e4(args) -> None:
                       recovery={"strategy": "A"})
         with Session(conf, f"e4-{name}", restart=False) as s:
             run_load(s.cluster.address, prompts[:4], args.max_new)        # warm-up
-            for rep in range(args.repeats):
+            # One request at a time is slow and has no batching noise: one repeat.
+            for rep in range(1 if "one-at-a-time" in name else args.repeats):
                 summary, _ = run_load(s.cluster.address, prompts, args.max_new)
                 out.add({"setup": name, "stages": n, **{k: sched.get(k, "") for k in
                          ("microbatches", "batching", "max_batch_requests")},
