@@ -55,9 +55,9 @@ Findings:
 - [x] Strategy B, KV checkpoint to local SSD, restart on same GPU, short replay — DiskStore in `relaylm/stage/checkpoints.py`; the coordinator waits for the restarted stage (`recovery.restart_wait_s`)
 - [x] Write-ahead log with group commit; coordinator restart; client resume from step — `relaylm/coordinator/wal.py`, `Coordinator._load`, `generate(resume=True)`; `tests/test_wal.py`, `tests/test_restart.py`
 - [x] Delay/drop proxy and coordinator step retries — `relaylm/proxy.py`, `timing.retry_after_s`, stages recompute a repeated micro-batch (`StageRuntime._prepare_repeat`); `tests/test_proxy.py`
-- [x] Move to Qwen2.5-1.5B and re-check golden outputs — `configs/qwen1.5b.toml` (layers 10/9/9); golden outputs identical on GTX 1080 Ti and RTX 2080 Ti (20/20, `golden/Qwen--Qwen2.5-1.5B/`); Phase 1 gate on 1.5B passed on RTX 2080 Ti (own loop 20/20, pipeline 20/20 one at a time and batched, 2.42× with 3 micro-batches)
+- [x] Move to Qwen2.5-1.5B and re-check golden outputs — `configs/qwen1.5b.toml` (layers 10/9/9); golden outputs identical on GTX 1080 Ti and RTX 2080 Ti (20/20, `golden/Qwen--Qwen2.5-1.5B/`); Phase 1 gate on 1.5B passed on RTX 2080 Ti (own loop 20/20, pipeline 20/20 one at a time and batched, 2.42× with 3 micro-batches) and GTX 1080 Ti (all 20/20, 2.50×)
 
-**Gate: feature freeze Nov 21. Passed Nov 8** on gnode058 (4× RTX 2080 Ti) with Qwen2.5-1.5B (`results/phase3/`); GTX 1080 Ti run pending. For each of A, B and C: four seeded kill -9 trials at batch size 1 all matched golden exactly, and a kill with all 20 prompts in flight gave 20/20 exact. kill -9 of the coordinator with all prompts in flight: it restarted from its log, all 20 streams resumed, 20/20 exact, nothing replayed. Behind the delay/drop proxy (2% of Forward/ReportTokens dropped, 2 ± 1 ms delay): 15 of 1,093 calls dropped, every one repaired by a resend, 20/20 exact, no reconfiguration.
+**Gate: feature freeze Nov 21. Passed Nov 8** on gnode058 (4× RTX 2080 Ti) and gnode042 (4× GTX 1080 Ti) with Qwen2.5-1.5B (`results/phase3/`). For each of A, B and C: four seeded kill -9 trials at batch size 1 all matched golden exactly, and a kill with all 20 prompts in flight gave 20/20 exact. kill -9 of the coordinator with all prompts in flight: it restarted from its log, all 20 streams resumed, 20/20 exact, nothing replayed. Behind the delay/drop proxy (2% of Forward/ReportTokens dropped, 2 ± 1 ms delay): 15 of 1,093 calls dropped (15 of 1,098 on the 1080 Ti), every one repaired by a resend, 20/20 exact, no reconfiguration. On the 1080 Ti, client stalls were 1.8–9.9 s for A, 4.8–6.4 s for B and 2.6–3.7 s for C; the coordinator restart left a longest client gap of 6.5 s.
 
 Findings:
 - Detection takes 2.5–2.7 s for every strategy (lease 2 s + margin 0.5 s + up to one heartbeat interval), except a killed first stage, which the coordinator's own send notices at once.
@@ -75,6 +75,12 @@ Findings:
 - [ ] E5 network cost (one vs two nodes, fp32 vs fp16)
 - [ ] E6 cost-model placement vs equal split (tier 3 only)
 - [ ] Scripts write CSV; plots generated from CSV only — `scripts/experiments.py` (e1–e5) writes `results/experiments/<exp>/*.csv`, `scripts/plots.py` makes the figures and `summary.md` from them
+
+First runs (Nov 8, RTX 2080 Ti) and what they found, all fixed in 35920b2:
+- gRPC's default 4 MB receive limit. A micro-batch of 1024-token prompts is 25 MB of activations (E2), and a stage's merged KV checkpoints for 32 requests also passed 4 MB (E1 and E5, strategy C). The receiver refused them with RESOURCE_EXHAUSTED; the stage retried, the coordinator's step timeout recovered the pipeline every 30 s, and each request gave up after ten recoveries. Outputs never went wrong, and C fell back to older checkpoints, but E1's C rows at batch 32 replayed 300–600 tokens instead of a few per request. Every server and channel now has no size limit, and checkpoint calls carry at most 32 MB.
+- A worker armed as the new standby preloads in the background (6–7 s on a 1080 Ti); a kill right after found it mid-load (promotions of 0.4–2.7 s instead of 0.02 s). Experiments and the gate now wait until the standby reports it holds every layer.
+- E3's lost-heartbeat sweep stopped at 50% loss: a worker fenced while the cluster was starting counted as a crash. A fenced exit under the supervisor no longer counts, false failures are counted from fenced restarts (a falsely suspected standby triggers no recovery, so counting recoveries missed it), and a loss level at which the cluster never gets fully up is recorded instead of ending the run.
+- Re-run: E1 strategy C, E2, E3 lost heartbeats, E5. E1 A and B, E3 pauses and delay/drop, and E4 were unaffected (no message over 4 MB, no standby) and stand.
 
 ## Phase 5: report and demo (Nov 27–29)
 
