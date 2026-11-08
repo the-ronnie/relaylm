@@ -76,6 +76,9 @@ python -m relaylm.bench --requests 48 --max-new-tokens 64    # load test
 python scripts/phase1_gate.py --config configs/local.toml    # golden match + micro-batch speedup
 python scripts/phase2_gate.py --config configs/local.toml    # kill -9, short pause, zombie
 python scripts/phase3_gate.py --config configs/qwen1.5b.toml # strategies A/B/C, coordinator kill, proxy
+python scripts/demo.py --kill stage1 --at 20 --kill coordinator --at 60   # live demo, Qwen2.5-1.5B
+python scripts/experiments.py e1 --config configs/qwen1.5b.toml           # e1 to e5, CSVs in results/experiments/
+python scripts/plots.py                                      # figures + summary.md in results/plots/
 ```
 
 Fault injection by hand, against a launcher started with `--restart` (process ids are in the log directory):
@@ -100,6 +103,8 @@ sbatch slurm/one_node.sbatch                           # cluster starts and hear
 sbatch --constraint=2080ti slurm/phase1_gate.sbatch    # Phase 1 gate on one 4-GPU node
 sbatch --constraint=2080ti slurm/phase2_gate.sbatch    # Phase 2 gate (add --seed N to vary faults)
 sbatch --constraint=2080ti slurm/phase3_gate.sbatch    # Phase 3 gate on Qwen2.5-1.5B
+sbatch --constraint=2080ti slurm/experiment.sbatch e1  # one experiment (e1 to e5) per job
+sbatch --constraint=2080ti slurm/demo.sbatch           # the demo, output in the job log
 python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080-ti}.jsonl
 ```
 

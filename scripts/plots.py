@@ -41,6 +41,11 @@ plt.rcParams.update({
 })
 
 
+SETUP_COLORS = {"3stage-mb3": "#6250d6", "1stage-mb1": "#52514e", "3stage-static": "#8a8984"}
+SETUP_NAMES = {"1stage-mb1": "1 stage", "3stage-mb3": "3 stages, continuous batching",
+               "3stage-static": "3 stages, static batching"}
+
+
 def read(results: Path, exp: str) -> list[dict]:
     rows = []
     for path in sorted((results / exp).glob("*.csv")):
@@ -316,9 +321,11 @@ def e4(rows, out) -> str:
         for i, s in enumerate(names):
             pts = sorted((num(r["rate"]), num(r["ttft_ms_p50"]), num(r["latency_s_p99"]))
                          for r in opened if r["setup"] == s)
-            color = SERIES[i % len(SERIES)]
+            # Setups, not strategies: greys for the references, one accent (violet, a hue
+            # no strategy uses) for continuous batching across 3 stages.
+            color = SETUP_COLORS.get(s, INK_2)
             axes[0].plot([p[0] for p in pts], [p[1] for p in pts], marker="o", color=color,
-                         label=s)
+                         label=SETUP_NAMES.get(s, s))
             axes[1].plot([p[0] for p in pts], [p[2] for p in pts], marker="o", color=color)
         axes[0].set_ylabel("time to first token, p50 (ms)")
         axes[1].set_ylabel("request latency, p99 (s)")
@@ -363,20 +370,34 @@ def e5(rows, out) -> str:
     axes[0].grid(axis="x", visible=False)
     if c:
         ks = sorted({int(r["k"]) for r in c})
-        vals = [med(num(r["checkpoint_mb_s"]) for r in c if int(r["k"]) == k) for k in ks]
+        vals = [med(num(r["checkpoint_bytes"]) / num(r["tokens"]) / 1024
+                    for r in c if int(r["k"]) == k) for k in ks]
         bars = axes[1].bar(range(len(ks)), vals, 0.5, color=STRATEGY_COLOR["C"])
-        bar_labels(axes[1], bars, "{:.2f}")
+        bar_labels(axes[1], bars, "{:.0f} KB")
         axes[1].set_xticks(range(len(ks)), [f"k={k}" for k in ks])
-        axes[1].set_ylabel("MB/s to the standby")
-        axes[1].set_title("Checkpoint bandwidth (strategy C)", loc="left")
+        axes[1].set_ylabel("KB per generated token")
+        axes[1].set_title("KV checkpoints to the standby (strategy C)", loc="left")
         axes[1].grid(axis="x", visible=False)
     save(fig, out, "e5_network")
-    return table("E5: network cost (one node)", [
-        "wire", "strategy", "k", "tok/s", "ms/token", "bytes/token", "checkpoint MB/s",
-        "exact", "token match"],
-        [[r["wire"], r["strategy"], r["k"], num(r["throughput_tok_s"]),
-          num(r["ms_per_token"]), num(r["bytes_per_token"]), num(r["checkpoint_mb_s"]),
-          f"{r['exact_requests']}/{r['requests']}", num(r["token_match_rate"])] for r in rows])
+
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["wire"], r["strategy"], r["k"]), []).append(r)
+    base = med(num(r["throughput_tok_s"]) for r in a if r["wire"] == "float32")
+    body = []
+    for (wire, strategy, k), rs in sorted(groups.items(), key=lambda g: (
+            g[0][0] != "float32", g[0][1], int(g[0][2] or 0))):
+        tput = med(num(r["throughput_tok_s"]) for r in rs)
+        body.append([wire, strategy, k, len(rs), tput,
+                     f"{(tput / base - 1) * 100:+.1f}%" if base else "",
+                     med(num(r["ms_per_token"]) for r in rs),
+                     med(num(r["bytes_per_token"]) for r in rs),
+                     med(num(r["checkpoint_bytes"]) / num(r["tokens"]) / 1024 for r in rs),
+                     f"{sum(int(r['exact_requests']) for r in rs)}/"
+                     f"{sum(int(r['requests']) for r in rs)}"])
+    return table("E5: network cost (one node; medians over runs)", [
+        "wire", "strategy", "k", "runs", "tok/s", "vs fp32 A", "ms/token",
+        "bytes/token between stages", "checkpoint KB/token", "exact"], body)
 
 
 def main() -> int:
