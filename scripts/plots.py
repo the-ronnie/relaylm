@@ -70,9 +70,11 @@ def bar_labels(ax, bars, fmt="{:.2f}"):
     for b in bars:
         h = b.get_height()
         if h == h:   # not NaN
+            down = h < 0          # below a bar that hangs under zero
             ax.annotate(fmt.format(h), (b.get_x() + b.get_width() / 2, h),
-                        xytext=(0, 3), textcoords="offset points", ha="center",
-                        va="bottom", fontsize=8, color=INK_2)
+                        xytext=(0, -3 if down else 3), textcoords="offset points",
+                        ha="center", va="top" if down else "bottom", fontsize=8,
+                        color=INK_2)
 
 
 def save(fig, out: Path, name: str) -> None:
@@ -84,13 +86,15 @@ def save(fig, out: Path, name: str) -> None:
 
 def table(title: str, header: list[str], rows: list[list]) -> str:
     def cell(v):
+        if v is None:
+            return ""
         if isinstance(v, float):
             return f"{v:.3g}" if abs(v) < 1000 else f"{v:.0f}"
         return str(v)
     lines = [f"### {title}", "", "| " + " | ".join(header) + " |",
              "| " + " | ".join("---" for _ in header) + " |"]
     lines += ["| " + " | ".join(cell(v) for v in r) + " |" for r in rows]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n\n"
 
 
 # ---------------------------------------------------------------------- E1
@@ -207,15 +211,18 @@ def e2(rows, out) -> str:
                 t = med(num(r["throughput_tok_s"]) for r in steady
                         if r["config"] == c and int(r["context"]) == ctx)
                 ys.append(100 * (t / base[ctx] - 1) if t and base.get(ctx) else float("nan"))
-            bars = ax.bar(xs, ys, width * 0.9, color=palette[c],
-                          alpha=1.0 if c[1:] == "4" else 0.55, label=f"{c[0]}, k={c[1:]}")
+            # C's intervals as shades of one hue, darkest = most frequent checkpoints.
+            shade = {"1": 1.0, "4": 0.7, "16": 0.4}.get(c[1:], 1.0) if c[0] == "C" else 1.0
+            bars = ax.bar(xs, ys, width * 0.9, color=palette[c], alpha=shade,
+                          label=f"{c[0]}, k={c[1:]}")
             bar_labels(ax, bars, "{:+.1f}%")
         ax.axhline(0, color=INK_2, linewidth=0.8)
         ax.set_xticks(range(len(contexts)), [f"{c} tokens" for c in contexts])
         ax.set_ylabel("throughput vs strategy A (%)")
-        ax.set_title("Steady-state cost of checkpointing (no failures)", loc="left")
+        ax.set_title("Steady-state cost of checkpointing (median of 3 runs; spread up to ±10%)", loc="left")
         ax.grid(axis="x", visible=False)
-        ax.legend(ncol=len(others), loc="lower left", fontsize=8)
+        ax.legend(ncol=len(others), loc="lower left", bbox_to_anchor=(0, 1.08), fontsize=8)
+        ax.margins(y=0.12)
         save(fig, out, "e2_overhead")
 
     body = []

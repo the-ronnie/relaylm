@@ -68,23 +68,25 @@ Findings:
 
 ## Phase 4: experiments (Nov 22–26)
 
-- [ ] E1 recovery preserves output (A/B/C, batch 1 vs 32)
-- [ ] E2 checkpoint crossover (context 256–4,096, interval k)
-- [ ] E3 fencing (pause below/above lease, delay/drop)
-- [ ] E4 throughput and latency vs single process, static batching, one-at-a-time
-- [ ] E5 network cost (one vs two nodes, fp32 vs fp16)
-- [ ] E6 cost-model placement vs equal split (tier 3 only)
-- [ ] Scripts write CSV; plots generated from CSV only — `scripts/experiments.py` (e1–e5) writes `results/experiments/<exp>/*.csv`, `scripts/plots.py` makes the figures and `summary.md` from them
+- [x] E1 recovery preserves output (A/B/C, batch 1 vs 32) — 36 kill -9 trials, all 594 responses exact, no replay mismatches; mean stall 6.7 s (A), 6.2 s (B), 2.3 s (C) one request at a time, 8.4 / 6.6 / 3.4 s with 32
+- [x] E2 checkpoint crossover (context 256–4,096, interval k) — 135 trials, all 540 responses same as without failure; recovery after detection: A grows with tokens to replay (2–13 s), B flat at its restart (4–5 s, beats A after ~50 tokens with 256-token prompts, from the start with longer ones), C 0.14 s (k=1), 0.6 s (k=4), 1.7 s (k=16); steady cost: k=1 costs 12–14%, and C at 4096-token prompts 25–33% (prompt KV over gRPC); B's disk writes no visible cost
+- [x] E3 fencing (pause below/above lease, delay/drop) — no wrong, repeated or out-of-order token anywhere; pauses under 2.5 s cost their length, longer ones are cut off at 3.0–3.5 s; up to 10% of pipeline messages dropped, 20/20 exact every time; 70% of heartbeats lost: 45 false failures, 3 of 4 requests failed explicitly after 10 recoveries
+- [x] E4 throughput and latency vs single process, static batching, one-at-a-time — 3 stages with 4 micro-batches 116 tok/s vs 51 on one GPU (2.3×), static batching 91, one at a time 8; first token under 0.33 s at up to 8 req/s with continuous batching, 2.2–6.3 s with static
+- [x] E5 network cost (fp32 vs fp16; one node only, no two-node allocation) — 16 KB/token between stages in fp32, 8.1 in fp16 (still 96/96 exact); C's checkpoints 62–75 KB/token, 4.6× the activations; throughput differences within ±5% run-to-run spread
+- [ ] E6 cost-model placement vs equal split (tier 3 only) — dropped: needs the two-node allocation (mixed GPU types), which Ada's one-node-per-job QoS rules out without a special booking
+- [x] Scripts write CSV; plots generated from CSV only — `scripts/experiments.py` (e1–e5) writes `results/experiments/<exp>/*.csv`, `scripts/plots.py` makes the figures and `summary.md` from them (`results/plots/`)
 
 First runs (Nov 8, RTX 2080 Ti) and what they found, all fixed in 35920b2:
 - gRPC's default 4 MB receive limit. A micro-batch of 1024-token prompts is 25 MB of activations (E2), and a stage's merged KV checkpoints for 32 requests also passed 4 MB (E1 and E5, strategy C). The receiver refused them with RESOURCE_EXHAUSTED; the stage retried, the coordinator's step timeout recovered the pipeline every 30 s, and each request gave up after ten recoveries. Outputs never went wrong, and C fell back to older checkpoints, but E1's C rows at batch 32 replayed 300–600 tokens instead of a few per request. Every server and channel now has no size limit, and checkpoint calls carry at most 32 MB.
 - A worker armed as the new standby preloads in the background (6–7 s on a 1080 Ti); a kill right after found it mid-load (promotions of 0.4–2.7 s instead of 0.02 s). Experiments and the gate now wait until the standby reports it holds every layer.
 - E3's lost-heartbeat sweep stopped at 50% loss: a worker fenced while the cluster was starting counted as a crash. A fenced exit under the supervisor no longer counts, false failures are counted from fenced restarts (a falsely suspected standby triggers no recovery, so counting recoveries missed it), and a loss level at which the cluster never gets fully up is recorded instead of ending the run.
 - Re-run: E1 strategy C, E2, E3 lost heartbeats, E5. E1 A and B, E3 pauses and delay/drop, and E4 were unaffected (no message over 4 MB, no standby) and stand.
+- Reviewing the re-runs: recovery records merged a later lease expiry into a recovery that a refused send had already started, reporting 2.5 s of detection for a failure noticed at once (fixed in e4e587a; analyses use the stall minus wait, reconfigure and replay). E2 fired its kill only when the first request reached the step, so in every 4096-token cell the kill at step 112 never happened (that request ended first), and the victim stayed marked dead, which would have stalled the next trial. E2 had one trial per cell, too few for a steady-state overhead of a few percent: re-run with `--reps` for three trials per cell.
+- E5 had one run per configuration; two more runs made the medians (throughput spread between runs was up to 17 tokens/s).
 
 ## Phase 5: report and demo (Nov 27–29)
 
-- [ ] Live demo script, kill a stage while the client stream continues — `scripts/demo.py` (kills a stage and the coordinator mid-stream, then checks the output against a fault-free run)
+- [x] Live demo script, kill a stage while the client stream continues — `scripts/demo.py` (kills a stage and the coordinator mid-stream, then checks the output against a fault-free run); on Ada (`slurm/demo.sbatch`, gnode059): stage kill 3.2 s, coordinator kill 6.2 s, output identical to a fault-free run
 - [ ] Report covering design, guarantees, failure model, results and limitations
 - [ ] README with local and SLURM one-command launch
 
