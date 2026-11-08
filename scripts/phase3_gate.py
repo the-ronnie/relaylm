@@ -344,4 +344,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    # Exit at once: results are written, the clusters stopped. A gRPC thread left behind
+    # once kept a finished run alive until its time limit (holding the GPU node).
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

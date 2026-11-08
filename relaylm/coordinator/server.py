@@ -348,6 +348,7 @@ class Coordinator:
         if self.port == 0:
             raise RuntimeError(f"could not bind port {self._port}")
         self._server.start()
+        self._started_at = self.membership.now()   # workers can re-register from now on
         self.scheduler.start()
         for th in self._threads:
             th.start()

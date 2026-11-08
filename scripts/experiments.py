@@ -1,0 +1,613 @@
+"""Phase 4 experiments. Each writes CSV rows to results/experiments/<exp>/<host>_<gpu>.csv;
+plots are made from those files only (scripts/plots.py).
+
+    python scripts/experiments.py e1 --config configs/qwen1.5b.toml    # recovery keeps output
+    python scripts/experiments.py e2 ...                               # checkpoint crossover
+    python scripts/experiments.py e3 ...                               # fencing, delay/drop
+    python scripts/experiments.py e4 ...                               # throughput, latency
+    python scripts/experiments.py e5 ...                               # network cost
+
+E1  Does recovery preserve output? Strategy A/B/C, batch 1 and 32, seeded victims and
+    failure points, 3 seeds. Token match rate against golden, first divergent step.
+E2  Where does checkpointing pay off? Context length, tokens generated before the
+    failure, checkpoint interval k. Recovery time, recomputed tokens, steady-state
+    slowdown against strategy A.
+E3  Does fencing hold? Pauses below and above the lease; message delay and drop rates,
+    also on heartbeats. Stale or repeated tokens accepted (target 0), time to detect.
+E4  Does the pipeline scale? Micro-batches in flight, stage count, request rate; against
+    a single process, static batching and one request at a time.
+E5  What does the network cost? fp32 against fp16 activations (one node; see the plan's
+    fallback without the two-node allocation): bytes per token, time per token, and the
+    standby's checkpoint bandwidth.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import csv
+import random
+import signal
+import socket
+import statistics
+import sys
+import threading
+import time
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from relaylm import config as cfg  # noqa: E402
+from relaylm.bench import run_load, run_open_loop  # noqa: E402
+from relaylm.client import stub_for  # noqa: E402
+from relaylm.correctness import compare, summarize as match_summary  # noqa: E402
+from relaylm.faults import FaultPlan  # noqa: E402
+from relaylm.gpu import device_tag_from_name, first_gpu_name  # noqa: E402
+from relaylm.launch import Cluster  # noqa: E402
+from relaylm.model.spec import ModelSpec, resolve_model_dir  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from phase1_gate import golden_path, load_golden  # noqa: E402
+from phase2_gate import Stream, incarnation, run_streams, wait_for  # noqa: E402
+from phase3_gate import status_of  # noqa: E402
+
+STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
+HOST = socket.gethostname().split(".")[0]
+GPU = first_gpu_name() or "cpu"
+
+
+# ---------------------------------------------------------------------- output
+
+class Csv:
+    """Appends rows to results/experiments/<exp>/<host>_<gpu>.csv."""
+
+    def __init__(self, exp: str, out: str):
+        self.path = Path(out) / exp / f"{HOST}_{device_tag_from_name(GPU)}.csv"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def add(self, row: dict) -> None:
+        row = {"run": STAMP, "host": HOST, "gpu": GPU, **row}
+        new = not self.path.exists()
+        if not new:
+            with open(self.path) as f:
+                header = next(csv.reader(f))
+            if header != list(row):        # columns changed: start a new file
+                self.path = self.path.with_name(f"{self.path.stem}_{STAMP}.csv")
+                new = True
+        with open(self.path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(row))
+            if new:
+                w.writeheader()
+            w.writerow(row)
+
+
+# ---------------------------------------------------------------------- configs
+
+def derive(base: Path, name: str, stages: int | None = None, **sections) -> Path:
+    """A copy of the base config with some sections changed (and optionally a different
+    number of stages, layers split evenly), written next to the experiment logs."""
+    data = tomllib.loads(base.read_text())
+    if stages is not None:
+        model = data["model"]
+        spec = ModelSpec.from_dir(resolve_model_dir(model["name"], model.get("revision", "main"),
+                                                    weights=False))
+        workers = [w for w in data["workers"] if w["role"] == "stage"]
+        standby = [w for w in data["workers"] if w["role"] == "standby"]
+        if stages != len(workers):
+            n = spec.num_layers
+            cuts = [round(i * n / stages) for i in range(stages + 1)]
+            template = workers[0]
+            workers = [{**template, "id": f"stage{i}", "port": template["port"] + i, "gpu": i,
+                        "layers": [cuts[i], cuts[i + 1]]} for i in range(stages)]
+        data["workers"] = workers + standby
+    for section, values in sections.items():
+        if values is None:
+            data.pop(section, None)
+        else:
+            data[section] = {**data.get(section, {}), **values}
+    path = Path(f"logs/experiments/{STAMP}/{name}.toml")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(cfg.to_toml(data))
+    cfg.load(path)      # validate
+    return path
+
+
+class Session:
+    """A cluster for one configuration, with the helpers every experiment needs."""
+
+    def __init__(self, config: Path, name: str, strategy: str | None = None,
+                 interval: int | None = None, restart: bool = True):
+        self.name = name
+        self.cluster = Cluster(config, log_dir=f"logs/experiments/{STAMP}/{name}", quiet=True,
+                               restart=restart, strategy=strategy,
+                               checkpoint_interval=interval)
+        self.dead: set[tuple[str, int]] = set()
+
+    def __enter__(self) -> "Session":
+        self.cluster.start()
+        ready, crashed = self.cluster.wait_ready(900)
+        if not ready:
+            self.cluster.stop()
+            raise SystemExit(f"{self.name}: not ready (crashed {crashed}); "
+                             f"see {self.cluster.log_dir}")
+        self.stub = stub_for(self.cluster.address)
+        self.config = self.cluster.config
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.cluster.stop()
+
+    def status(self):
+        return status_of(self.cluster)
+
+    def settled(self) -> bool:
+        s = self.status()
+        ok = len(s.workers) == len(self.config.workers) and not s.recovering and all(
+            w.state == "alive" and (w.worker_id, w.incarnation) not in self.dead
+            for w in s.workers)
+        return ok and (self.config.recovery.strategy != "C" or bool(s.standby))
+
+    def settle(self, timeout_s: float = 300) -> None:
+        def quiet():
+            if not self.settled():
+                return False
+            time.sleep(0.5)
+            return self.settled()
+
+        if not wait_for(quiet, timeout_s, 0.25):
+            raise SystemExit(f"{self.name}: did not settle; see {self.cluster.log_dir}")
+
+    def doom(self, victim: str) -> None:
+        self.dead.add((victim, incarnation(self.status(), victim)))
+
+    def recovery_after(self, before: int):
+        def find():
+            return next((r for r in list(self.status().recoveries)[before:]
+                         if not r.planned), None)
+        if not wait_for(lambda: find() is not None, 30):
+            return None
+        wait_for(lambda: find().caught_up, 120)
+        return find()
+
+    def worker_stats(self) -> dict[str, dict[str, float]]:
+        return {w.worker_id: dict(w.stats) for w in self.status().workers}
+
+
+def recovery_cols(rec) -> dict:
+    keys = ["detect_s", "wait_s", "reconfigure_s", "catch_up_s", "checkpoint_query_s",
+            "kept_tokens", "replayed_tokens", "replayed_requests", "replay_mismatches"]
+    if rec is None:
+        return {k: "" for k in keys} | {"replaced": "", "recovered": False}
+    return {k: round(getattr(rec, k), 4) if isinstance(getattr(rec, k), float)
+            else getattr(rec, k) for k in keys} | {"replaced": " ".join(rec.replaced),
+                                                     "recovered": True}
+
+
+def first_divergence(expected: list[int], got: list[int]) -> int:
+    """1-based step of the first differing token; 0 if identical."""
+    for i, (a, b) in enumerate(zip(expected, got)):
+        if a != b:
+            return i + 1
+    return 0 if len(expected) == len(got) else min(len(expected), len(got)) + 1
+
+
+def kill_at(session: Session, victim: str, total_tokens: int):
+    """A token callback that kill -9s `victim` once `total_tokens` tokens have arrived
+    (counted over every stream sharing it)."""
+    lock, count, fired = threading.Lock(), [0], []
+
+    def trigger(event):
+        with lock:
+            count[0] += 1
+            if count[0] >= total_tokens and not fired:
+                fired.append(time.perf_counter())
+                session.cluster.signal(victim, signal.SIGKILL)
+
+    trigger.fired = fired
+    return trigger
+
+
+# ---------------------------------------------------------------------- E1
+
+def e1(args) -> None:
+    out = Csv("e1", args.out)
+    rows, golden, max_new = load_golden(golden_path(cfg.load(args.config), args.golden))
+    long_rows = [r for r in rows if len(golden[r["id"]]) >= 16]
+    for strategy in args.strategies:
+        with Session(Path(args.config), f"e1-{strategy}", strategy, args.k) as s:
+            for seed in args.seeds:
+                plan = FaultPlan(seed)
+                for batch in args.batches:
+                    for trial in range(args.trials):
+                        s.settle()
+                        victim = plan.victim(list(s.status().pipeline))
+                        s.doom(victim)
+                        before = len(s.status().recoveries)
+                        if batch == 1:
+                            row = plan.sample(long_rows, 1)[0]
+                            at = plan.after_tokens(4, len(golden[row["id"]]) - 4)
+                            batch_rows = [row]
+                        else:
+                            batch_rows = [rows[i % len(rows)] for i in range(batch)]
+                            at = plan.after_tokens(batch * 4, batch * 24)
+                        trigger = kill_at(s, victim, at)
+                        streams = run_streams([Stream(s.stub, r, max_new, trigger)
+                                               for r in batch_rows])
+                        rec = s.recovery_after(before)
+                        exp = [golden[r["id"]] for r in batch_rows]
+                        got = [st.tokens for st in streams]
+                        divs = [first_divergence(e, g) for e, g in zip(exp, got)]
+                        matched = sum(sum(a == b for a, b in zip(e, g)) for e, g in zip(exp, got))
+                        total = sum(max(len(e), len(g)) for e, g in zip(exp, got))
+                        r = {"strategy": strategy, "k": s.config.recovery.checkpoint_interval,
+                             "batch": batch, "seed": seed, "trial": trial, "victim": victim,
+                             "kill_after_tokens": at, "requests": batch,
+                             "exact_requests": sum(d == 0 for d in divs),
+                             "token_match_rate": round(matched / total, 5) if total else 1.0,
+                             "first_divergence": min([d for d in divs if d] or [0]),
+                             "client_errors": sum(bool(st.error) for st in streams),
+                             "client_max_gap_s": max(st.max_gap_s for st in streams),
+                             **recovery_cols(rec)}
+                        out.add(r)
+                        print(f"e1 {strategy} b{batch} seed {seed} #{trial}: kill {victim} after "
+                              f"{at}: {r['exact_requests']}/{batch} exact, stall "
+                              f"{r['client_max_gap_s']}s, kept {r['kept_tokens']}, replayed "
+                              f"{r['replayed_tokens']}", flush=True)
+
+
+# ---------------------------------------------------------------------- E2
+
+def long_prompts(rows, length: int, n: int, seed: int) -> list[list[int]]:
+    """n prompts of exactly `length` tokens, made of golden prompt text (so the model
+    sees language, not noise)."""
+    pool = [t for r in rows for t in r["prompt_token_ids"]]
+    rng = random.Random(seed)
+    out = []
+    for _ in range(n):
+        start = rng.randrange(len(pool))
+        out.append([pool[(start + i) % len(pool)] for i in range(length)])
+    return out
+
+
+def e2(args) -> None:
+    out = Csv("e2", args.out)
+    rows, _, _ = load_golden(golden_path(cfg.load(args.config), args.golden))
+    for spec in args.configs:                 # e.g. A, B4, C4, C1, C16
+        strategy, k = spec[0], int(spec[1:] or 0) or None
+        name = f"e2-{spec}"
+        with Session(Path(args.config), name, strategy, k) as s:
+            for length in args.contexts:
+                prompts = long_prompts(rows, length, args.requests, seed=length)
+                ids = [{"id": f"L{length}-{i}", "prompt_token_ids": p}
+                       for i, p in enumerate(prompts)]
+                # Steady state, no failure: the reference outputs and the throughput.
+                s.settle()
+                before_stats = s.worker_stats()
+                start = time.perf_counter()
+                ref = run_streams([Stream(s.stub, r, args.max_new) for r in ids])
+                took = time.perf_counter() - start
+                after_stats = s.worker_stats()
+                tokens = sum(len(st.tokens) for st in ref)
+                ckpt = sum(after_stats[w].get("checkpoint_bytes", 0)
+                           - before_stats.get(w, {}).get("checkpoint_bytes", 0)
+                           for w in after_stats)
+                out.add({"kind": "steady", "config": spec, "strategy": strategy,
+                         "k": s.config.recovery.checkpoint_interval, "context": length,
+                         "requests": args.requests, "fail_at": "", "seconds": round(took, 3),
+                         "tokens": tokens, "throughput_tok_s": round(tokens / took, 2),
+                         "checkpoint_mb": round(ckpt / 2**20, 2), "exact_requests": "",
+                         "client_max_gap_s": max(st.max_gap_s for st in ref),
+                         **recovery_cols(None)})
+                print(f"e2 {spec} L{length}: steady {tokens / took:.1f} tok/s, checkpoints "
+                      f"{ckpt / 2**20:.1f} MB", flush=True)
+                for fail_at in args.fail_at:
+                    if fail_at >= args.max_new - 2:
+                        continue
+                    plan = FaultPlan(length * 1000 + fail_at)
+                    s.settle()
+                    victim = plan.victim(list(s.status().pipeline))
+                    s.doom(victim)
+                    before = len(s.status().recoveries)
+                    lock, fired = threading.Lock(), []
+
+                    def trigger(event, victim=victim, fail_at=fail_at):
+                        with lock:
+                            if event.step == fail_at and not fired:
+                                fired.append(True)
+                                s.cluster.signal(victim, signal.SIGKILL)
+
+                    streams = [Stream(s.stub, r, args.max_new, trigger if i == 0 else None)
+                               for i, r in enumerate(ids)]
+                    run_streams(streams)
+                    rec = s.recovery_after(before)
+                    exact = sum(st.tokens == r.tokens for st, r in zip(streams, ref))
+                    out.add({"kind": "fault", "config": spec, "strategy": strategy,
+                             "k": s.config.recovery.checkpoint_interval, "context": length,
+                             "requests": args.requests, "fail_at": fail_at, "seconds": "",
+                             "tokens": "", "throughput_tok_s": "", "checkpoint_mb": "",
+                             "exact_requests": exact,
+                             "client_max_gap_s": max(st.max_gap_s for st in streams),
+                             **recovery_cols(rec)})
+                    print(f"e2 {spec} L{length} fail@{fail_at}: kill {victim}, stall "
+                          f"{max(st.max_gap_s for st in streams):.2f}s, kept "
+                          f"{rec.kept_tokens if rec else '?'}, replayed "
+                          f"{rec.replayed_tokens if rec else '?'}, {exact}/{len(ids)} same as "
+                          f"no failure", flush=True)
+
+
+# ---------------------------------------------------------------------- E3
+
+def e3(args) -> None:
+    out = Csv("e3", args.out)
+    base = Path(args.config)
+    rows, golden, max_new = load_golden(golden_path(cfg.load(base), args.golden))
+    t = cfg.load(base).timing
+
+    # 1. Pauses below and above the lease.
+    with Session(base, "e3-pause", "A") as s:
+        row = max(rows, key=lambda r: len(golden[r["id"]]))
+        for pause in args.pauses:
+            for rep in range(args.repeats):
+                s.settle()
+                before_status = s.status()
+                pipeline = list(before_status.pipeline)
+                victim = "stage1" if "stage1" in pipeline else pipeline[1]
+                victim_inc = incarnation(before_status, victim)
+                before = len(before_status.recoveries)
+                stale_before = before_status.counters.get("stale_rejected", 0)
+                resumed = []
+
+                def trigger(event, victim=victim, pause=pause):
+                    if event.step == 5 and not resumed:
+                        resumed.append(True)
+                        s.cluster.signal(victim, signal.SIGSTOP)
+                        threading.Timer(pause, s.cluster.signal,
+                                        (victim, signal.SIGCONT)).start()
+
+                started = time.perf_counter()
+                st = Stream(s.stub, row, max_new, trigger).run()
+                time.sleep(max(0.0, pause + 1.0 - (time.perf_counter() - started)))
+                recs = [r for r in s.status().recoveries[before:] if not r.planned]
+                recovered = bool(recs)
+                rec = s.recovery_after(before) if recovered else None
+                status = s.status()
+                if recovered:            # fenced: it exits and comes back as a new process
+                    s.dead.add((victim, victim_inc))
+                out.add({"test": "pause", "pause_s": pause, "rep": rep, "drop": "",
+                         "delay_ms": "", "methods": "",
+                         "lease_s": t.lease_s, "margin_s": t.safety_margin_s,
+                         "recovered": recovered,
+                         "detect_s": round(rec.detect_s, 3) if rec else "",
+                         "exact_requests": int(st.tokens == golden[row["id"]] and not st.error),
+                         "requests": 1, "client_errors": int(bool(st.error)),
+                         "stale_rejected": status.counters.get("stale_rejected", 0) - stale_before,
+                         "retries": "", "duplicates_rejected": "", "repeats": "",
+                         "false_failures": "", "throughput_tok_s": "",
+                         "client_max_gap_s": st.max_gap_s})
+                print(f"e3 pause {pause}s: {'recovered' if recovered else 'no recovery'}"
+                      + (f" (detect {rec.detect_s:.2f}s)" if rec else "")
+                      + f", stall {st.max_gap_s:.2f}s, "
+                      f"{'exact' if st.tokens == golden[row['id']] else 'MISMATCH'}", flush=True)
+
+    # 2. Delayed and dropped pipeline messages.
+    for drop in args.drops:
+        for delay in args.delays:
+            stages = [w.id for w in cfg.load(base).stages]
+            conf = derive(base, f"e3-drop{drop}-delay{delay}",
+                          proxy={"targets": stages + ["coordinator"], "port_offset": 10,
+                                 "delay_ms": float(delay), "jitter_ms": float(delay) / 2,
+                                 "drop": float(drop), "methods": ["Forward", "ReportTokens"],
+                                 "seed": 1},
+                          timing={"retry_after_s": 1.0})
+            with Session(conf, f"e3-drop{drop}-delay{delay}", "A") as s:
+                start = time.perf_counter()
+                streams = run_streams([Stream(s.stub, r, max_new) for r in rows])
+                took = time.perf_counter() - start
+                status = s.status()
+                m = match_summary(compare(golden, {st.row["id"]: st.tokens for st in streams}))
+                repeats = sum(w.get("repeats", 0) for w in s.worker_stats().values())
+                tokens = sum(len(st.tokens) for st in streams)
+                out.add({"test": "drop", "pause_s": "", "rep": 0, "drop": drop,
+                         "delay_ms": delay, "methods": "Forward ReportTokens",
+                         "lease_s": t.lease_s, "margin_s": t.safety_margin_s,
+                         "recovered": len(status.recoveries) > 0, "detect_s": "",
+                         "exact_requests": m["exact_matches"], "requests": m["prompts"],
+                         "client_errors": sum(bool(st.error) for st in streams),
+                         "stale_rejected": status.counters.get("stale_rejected", 0),
+                         "retries": status.counters.get("retries", 0),
+                         "duplicates_rejected": status.counters.get("duplicates_rejected", 0),
+                         "repeats": int(repeats), "false_failures": "",
+                         "throughput_tok_s": round(tokens / took, 2),
+                         "client_max_gap_s": max(st.max_gap_s for st in streams)})
+                print(f"e3 drop {drop} delay {delay}ms: {m['exact_matches']}/{m['prompts']} "
+                      f"exact, {status.counters.get('retries', 0)} resent, "
+                      f"{tokens / took:.1f} tok/s", flush=True)
+
+    # 3. Lost heartbeats: false failure declarations.
+    for drop in args.heartbeat_drops:
+        conf = derive(base, f"e3-hb{drop}",
+                      proxy={"targets": ["coordinator"], "port_offset": 10, "drop": float(drop),
+                             "methods": ["Heartbeat"], "seed": 2})
+        with Session(conf, f"e3-hb{drop}", "A") as s:
+            start = time.perf_counter()
+            streams = []
+            while time.perf_counter() - start < args.heartbeat_seconds:
+                streams += run_streams([Stream(s.stub, r, max_new) for r in rows[:4]])
+            status = s.status()
+            false = [r for r in status.recoveries if "lease expired" in r.reason]
+            ok = sum(st.tokens == golden[st.row["id"]] for st in streams)
+            out.add({"test": "heartbeat-drop", "pause_s": "", "rep": 0, "drop": drop,
+                     "delay_ms": "", "methods": "Heartbeat", "lease_s": t.lease_s,
+                     "margin_s": t.safety_margin_s, "recovered": bool(false), "detect_s": "",
+                     "exact_requests": ok, "requests": len(streams),
+                     "client_errors": sum(bool(st.error) for st in streams),
+                     "stale_rejected": status.counters.get("stale_rejected", 0),
+                     "retries": "", "duplicates_rejected": "", "repeats": "",
+                     "false_failures": len(false), "throughput_tok_s": "",
+                     "client_max_gap_s": max(st.max_gap_s for st in streams)})
+            print(f"e3 heartbeat drop {drop}: {len(false)} false failures, {ok}/{len(streams)} "
+                  f"exact", flush=True)
+
+
+# ---------------------------------------------------------------------- E4
+
+def e4(args) -> None:
+    out = Csv("e4", args.out)
+    base = Path(args.config)
+    rows, _, _ = load_golden(golden_path(cfg.load(base), args.golden))
+    prompts = [rows[i % len(rows)]["prompt_token_ids"] for i in range(args.requests)]
+    setups = []
+    for n in args.stages:
+        for mb in args.microbatches:
+            if n == 1 and mb > 1:
+                continue
+            setups.append((f"{n}stage-mb{mb}", n, {"microbatches": mb}))
+    setups.append(("3stage-static", 3, {"batching": "static"}))
+    setups.append(("3stage-one-at-a-time", 3, {"microbatches": 1, "max_batch_requests": 1}))
+    for name, n, sched in setups:
+        conf = derive(base, f"e4-{name}", stages=n, scheduler=sched,
+                      recovery={"strategy": "A"})
+        with Session(conf, f"e4-{name}", restart=False) as s:
+            run_load(s.cluster.address, prompts[:4], args.max_new)        # warm-up
+            for rep in range(args.repeats):
+                summary, _ = run_load(s.cluster.address, prompts, args.max_new)
+                out.add({"setup": name, "stages": n, **{k: sched.get(k, "") for k in
+                         ("microbatches", "batching", "max_batch_requests")},
+                         "load": "closed", "rate": "", "rep": rep, **summary})
+                print(f"e4 {name} closed #{rep}: {summary['throughput_tok_s']} tok/s, TTFT p50 "
+                      f"{summary['ttft_ms_p50']} ms, latency p99 {summary['latency_s_p99']} s",
+                      flush=True)
+            if name in args.open_loop:
+                for rate in args.rates:
+                    summary, _ = run_open_loop(s.cluster.address, prompts, args.max_new, rate,
+                                               seed=int(rate * 100))
+                    out.add({"setup": name, "stages": n, **{k: sched.get(k, "") for k in
+                             ("microbatches", "batching", "max_batch_requests")},
+                             "load": "open", "rate": rate, "rep": 0,
+                             **{k: v for k, v in summary.items() if k != "offered_rate"}})
+                    print(f"e4 {name} open {rate}/s: {summary['throughput_tok_s']} tok/s, TTFT "
+                          f"p50 {summary['ttft_ms_p50']} p99 {summary['ttft_ms_p99']} ms",
+                          flush=True)
+
+
+# ---------------------------------------------------------------------- E5
+
+def e5(args) -> None:
+    out = Csv("e5", args.out)
+    base = Path(args.config)
+    rows, golden, max_new = load_golden(golden_path(cfg.load(base), args.golden))
+    prompts = [rows[i % len(rows)] for i in range(args.requests)]
+    for wire in ("float32", "float16"):
+        for strategy, k in [("A", None)] + [("C", k) for k in args.intervals]:
+            if wire == "float16" and strategy != "A":
+                continue          # checkpoint bandwidth doesn't depend on the wire format
+            name = f"e5-{wire}-{strategy}{k or ''}"
+            conf = derive(base, name, model={"wire_dtype": wire},
+                          recovery={"strategy": strategy, **({"checkpoint_interval": k}
+                                                              if k else {})})
+            with Session(conf, name, restart=False) as s:
+                run_streams([Stream(s.stub, r, 8) for r in prompts[:4]])   # warm-up
+                before = s.worker_stats()
+                start = time.perf_counter()
+                streams = run_streams([Stream(s.stub, r, max_new) for r in prompts])
+                took = time.perf_counter() - start
+                after = s.worker_stats()
+
+                def delta(key, workers=None):
+                    return sum(after[w].get(key, 0) - before.get(w, {}).get(key, 0)
+                               for w in after if workers is None or w in workers)
+
+                stages = [w.id for w in s.config.stages]
+                tokens = sum(len(st.tokens) for st in streams)
+                exact = sum(st.tokens == golden[st.row["id"]] for st in streams)
+                matched = sum(sum(a == b for a, b in zip(golden[st.row["id"]], st.tokens))
+                              for st in streams)
+                expected = sum(len(golden[st.row["id"]]) for st in streams)
+                per_token = [(st.result.latency_s - st.result.ttft_s) * 1000
+                             / (len(st.tokens) - 1) for st in streams
+                             if st.result and len(st.tokens) > 1]
+                out.add({"wire": wire, "strategy": strategy, "k": k or "",
+                         "requests": len(prompts), "tokens": tokens,
+                         "seconds": round(took, 3), "throughput_tok_s": round(tokens / took, 2),
+                         "ms_per_token": round(statistics.fmean(per_token), 2),
+                         "activation_bytes": int(delta("bytes_sent", stages)),
+                         "bytes_per_token": round(delta("bytes_sent", stages) / tokens, 1),
+                         "checkpoint_bytes": int(delta("checkpoint_bytes", stages)),
+                         "checkpoint_mb_s": round(delta("checkpoint_bytes", stages) / took
+                                                  / 2**20, 2),
+                         "exact_requests": exact,
+                         "token_match_rate": round(matched / expected, 5)})
+                print(f"e5 {name}: {tokens / took:.1f} tok/s, "
+                      f"{delta('bytes_sent', stages) / tokens / 1024:.1f} KB/token between "
+                      f"stages, checkpoints {delta('checkpoint_bytes', stages) / took / 2**20:.2f}"
+                      f" MB/s, {exact}/{len(streams)} exact", flush=True)
+
+
+# ---------------------------------------------------------------------- main
+
+def ints(text: str) -> list[int]:
+    return [int(x) for x in text.split(",") if x]
+
+
+def floats(text: str) -> list[float]:
+    return [float(x) for x in text.split(",") if x]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("exp", choices=["e1", "e2", "e3", "e4", "e5"])
+    parser.add_argument("--config", default="configs/qwen1.5b.toml")
+    parser.add_argument("--golden", default=None)
+    parser.add_argument("--out", default="results/experiments")
+    # E1
+    parser.add_argument("--strategies", default="ABC")
+    parser.add_argument("--k", type=int, default=None, help="checkpoint interval (B, C)")
+    parser.add_argument("--batches", type=ints, default=[1, 32])
+    parser.add_argument("--seeds", type=ints, default=[1, 2, 3])
+    parser.add_argument("--trials", type=int, default=2, help="per seed and batch size")
+    # E2
+    parser.add_argument("--configs", default="A,B4,C4,C1,C16",
+                        type=lambda t: [x for x in t.split(",") if x])
+    parser.add_argument("--contexts", type=ints, default=[256, 1024, 4096])
+    parser.add_argument("--fail-at", type=ints, default=[16, 48, 112])
+    parser.add_argument("--max-new", type=int, default=128)
+    parser.add_argument("--requests", type=int, default=4)
+    # E3
+    parser.add_argument("--pauses", type=floats, default=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0])
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--drops", type=floats, default=[0.0, 0.01, 0.05, 0.1])
+    parser.add_argument("--delays", type=floats, default=[0.0, 5.0, 20.0])
+    parser.add_argument("--heartbeat-drops", type=floats, default=[0.2, 0.5, 0.7])
+    parser.add_argument("--heartbeat-seconds", type=float, default=60.0)
+    # E4
+    parser.add_argument("--stages", type=ints, default=[1, 2, 3])
+    parser.add_argument("--microbatches", type=ints, default=[1, 2, 3, 4, 6])
+    parser.add_argument("--rates", type=floats, default=[0.5, 1, 2, 4, 8])
+    parser.add_argument("--open-loop", default="3stage-mb3,1stage-mb1,3stage-static",
+                        type=lambda t: [x for x in t.split(",") if x])
+    # E5
+    parser.add_argument("--intervals", type=ints, default=[1, 4, 16])
+    args = parser.parse_args()
+
+    if args.exp == "e4" and args.requests == 4:
+        args.requests = 48
+    if args.exp == "e5" and args.requests == 4:
+        args.requests = 32
+    if args.exp == "e3" and args.max_new == 128:
+        args.max_new = 64
+    if args.exp == "e4" and args.max_new == 128:
+        args.max_new = 64
+    print(f"{args.exp} on {HOST} ({GPU}), config {args.config}, run {STAMP}", flush=True)
+    {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5": e5}[args.exp](args)
+    return 0
+
+
+if __name__ == "__main__":
+    code = main()
+    # Exit at once: results are written, the clusters stopped. A gRPC thread left behind
+    # once kept a finished run alive until its time limit (holding the GPU node).
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
