@@ -277,6 +277,21 @@ def test_resume_needs_a_newer_epoch(stop_after):
         s.resume(1)
 
 
+def test_resume_without_pause_forgets_old_batches(stop_after):
+    # A failure declared between "recovery done" and resume() used to leave the scheduler
+    # running; the next resume must not keep waiting for batches of the old epoch.
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=4)
+    s.submit(r)
+    old = pipe.wait_batches(1)[0]
+    s.resume(2)                                           # no pause() before it
+    assert s.oldest_inflight_age() < 1.0
+    again = pipe.wait_batches(2)[1]                       # rebuilt at once, not after a timeout
+    assert again.epoch == 2 and slots_of(again) == [(0, 2, 0)]
+    assert not answer(s, old, {"a": 9}).accepted
+
+
 def test_oldest_inflight_age_uses_the_clock(stop_after):
     now = [100.0]
     s, pipe = make(clock=lambda: now[0])

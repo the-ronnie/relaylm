@@ -191,6 +191,9 @@ class Scheduler:
                 self.stats["recoveries"] += 1
             self.replay = replay
             self._epoch = epoch
+            # Batches of older epochs are refused everywhere now; don't wait for them.
+            self._inflight.clear()
+            self._busy = [None] * self.settings.microbatches
             self._cv.notify_all()
         if replay.requests:
             log.info("epoch %d: replaying %d requests (%d generated tokens, %s mode)", epoch,

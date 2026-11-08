@@ -457,8 +457,10 @@ class Coordinator:
                 # before resuming, so the replay doesn't run on a dying worker.
                 self._wake.set()
                 return
+            # Resume under the lock: a failure declared from now on pauses the scheduler
+            # after this resume, never before it.
             self._broken = None
-        replay = self.scheduler.resume(epoch)
+            replay = self.scheduler.resume(epoch)
         replaced = [f"{b.worker_id}->{n.worker_id}" for b, n in zip(breakage.before, new)
                     if b.worker_id != n.worker_id]
         record = RecoveryRecord(epoch, "; ".join(breakage.reasons), replaced, breakage.detect_s,
@@ -585,11 +587,19 @@ class Coordinator:
             except queue.Empty:
                 continue
             req = pb.ReleaseRequest(epoch=self.membership.epoch, request_ids=ids)
+            # In parallel and without waiting: a paused stage must not hold up the others.
             for p in list(self.pipeline):
-                try:
-                    self._stub(p.worker_id).Release(req, timeout=RPC_TIMEOUT_S)
-                except grpc.RpcError as e:
-                    log.warning("release on %s failed: %s", p.worker_id, e.code().name)
+                call = self._stub(p.worker_id).Release.future(req, timeout=RPC_TIMEOUT_S)
+                call.add_done_callback(lambda c, wid=p.worker_id: self._release_done(wid, c))
+
+    @staticmethod
+    def _release_done(worker_id: str, call) -> None:
+        if call.cancelled():
+            return
+        e = call.exception()
+        if e is not None:
+            log.warning("release on %s failed: %s", worker_id,
+                        e.code().name if isinstance(e, grpc.RpcError) else e)
 
 
 def main(argv: list[str] | None = None) -> None:
