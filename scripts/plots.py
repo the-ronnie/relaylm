@@ -95,6 +95,22 @@ def table(title: str, header: list[str], rows: list[list]) -> str:
 
 # ---------------------------------------------------------------------- E1
 
+def detection(r) -> float:
+    """The part of the client's stall before the recovery started waiting: the stall minus
+    restart wait, reconfiguration and replay. (detect_s is the lease age of the reason
+    that started a recovery; when a refused send noticed the failure at once, older
+    records give a later lease expiry's age there instead.)"""
+    return max(0.0, num(r["client_max_gap_s"]) - num(r["wait_s"], 0)
+               - num(r["reconfigure_s"], 0) - num(r["catch_up_s"], 0))
+
+
+def after_detection(r) -> float:
+    """What a recovery cost once the failure was known: waiting for a replacement,
+    reconfiguring and replaying. Unlike the client's stall, it doesn't depend on whether
+    the killed process was the first stage (noticed at once) or not (lease)."""
+    return num(r["wait_s"], 0) + num(r["reconfigure_s"], 0) + num(r["catch_up_s"], 0)
+
+
 def e1(rows, out) -> str:
     if not rows:
         return ""
@@ -131,14 +147,16 @@ def e1(rows, out) -> str:
                      min(num(r["token_match_rate"], 1) for r in rs),
                      max(int(r["first_divergence"] or 0) for r in rs),
                      med(num(r["client_max_gap_s"]) for r in rs),
-                     med(num(r["detect_s"]) for r in rs),
+                     med(detection(r) for r in rs),
+                     med(num(r["wait_s"]) for r in rs),
                      med(num(r["catch_up_s"]) for r in rs),
                      med(num(r["kept_tokens"]) for r in rs),
                      med(num(r["replayed_tokens"]) for r in rs),
                      sum(int(num(r["replay_mismatches"], 0)) for r in rs)])
     return table("E1: recovery preserves output", [
         "strategy", "batch", "trials", "exact requests", "worst token match",
-        "first divergent step (worst)", "stall s (median)", "detect s", "replay s",
+        "first divergent step (worst)", "stall s (median)", "detection s", "restart wait s",
+        "replay s",
         "KV kept", "tokens replayed", "replay mismatches"], body)
 
 
@@ -160,15 +178,16 @@ def e2(rows, out) -> str:
             pts = defaultdict(list)
             for r in faults:
                 if r["config"] == c and int(r["context"]) == ctx:
-                    pts[int(r["fail_at"])].append(num(r["client_max_gap_s"]))
+                    pts[int(r["fail_at"])].append(after_detection(r))
             xs = sorted(pts)
             ax.plot(xs, [med(pts[x]) for x in xs], marker="o", color=STRATEGY_COLOR[c[0]],
                     label=c if c == "A" else f"{c[0]}, k={c[1:]}")
         ax.set_title(f"{ctx}-token prompts", loc="left")
         ax.set_xlabel("tokens generated before the kill")
         ax.set_xticks(sorted({int(r["fail_at"]) for r in faults}))
-        ax.set_ylim(bottom=0)
-    axes[0][0].set_ylabel("client stall (s)")
+    top = max((after_detection(r) for r in faults if r["config"] in main), default=1.0)
+    axes[0][0].set_ylim(0, top * 1.08)      # shared by every panel
+    axes[0][0].set_ylabel("recovery after detection (s)")
     axes[0][0].legend(loc="best", fontsize=8)
     save(fig, out, "e2_stall")
 
@@ -208,7 +227,9 @@ def e2(rows, out) -> str:
                       and int(r["fail_at"]) == fa]
                 if not fs:
                     continue
-                body.append([c, ctx, fa, med(num(r["client_max_gap_s"]) for r in fs),
+                body.append([c, ctx, fa, len(fs), med(num(r["client_max_gap_s"]) for r in fs),
+                             med(after_detection(r) for r in fs),
+                             med(num(r["wait_s"]) for r in fs),
                              med(num(r["reconfigure_s"]) for r in fs),
                              med(num(r["catch_up_s"]) for r in fs),
                              med(num(r["kept_tokens"]) for r in fs),
@@ -218,7 +239,8 @@ def e2(rows, out) -> str:
                              f"{sum(int(r['exact_requests']) for r in fs)}/"
                              f"{sum(int(r['requests']) for r in fs)}"])
     return table("E2: checkpoint crossover", [
-        "config", "prompt tokens", "killed after", "stall s", "reconfigure s", "replay s",
+        "config", "prompt tokens", "killed after", "trials", "stall s",
+        "after detection s", "restart wait s", "reconfigure s", "replay s",
         "KV kept", "tokens replayed", "steady tok/s", "checkpoint MB", "same as no failure"],
         body)
 
