@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROLES = ("stage", "standby")
 REPLAY_MODES = ("exact", "prefill")
+STRATEGIES = ("A", "B", "C")
 
 
 class ConfigError(ValueError):
@@ -54,6 +55,24 @@ class SchedulerConfig:
 
 
 @dataclass(frozen=True)
+class RecoveryConfig:
+    # What a replacement stage rebuilds its KV cache from after a failure.
+    # A: nothing; every running request replays from the prompt.
+    # B: the failed stage is restarted on the same GPU and restores the KV checkpoints it
+    #    wrote to node-local disk, then replays the steps since the last one.
+    # C: the standby holds KV checkpoints in host RAM (streamed by every stage) and the
+    #    full model, so it is promoted without loading anything.
+    strategy: str = "A"
+    checkpoint_interval: int = 4      # B and C: checkpoint after every k-th step
+    # B: where stages write checkpoints; "" = $RELAYLM_CHECKPOINT_DIR, else the temp dir.
+    checkpoint_dir: str = ""
+    # B: how long to wait for the failed stage to come back before using another spare.
+    restart_wait_s: float = 60.0
+    # The standby loads every layer at startup, so a promotion loads nothing.
+    standby_preload: bool = True
+
+
+@dataclass(frozen=True)
 class CoordinatorConfig:
     host: str
     port: int
@@ -84,6 +103,7 @@ class ClusterConfig:
     coordinator: CoordinatorConfig
     workers: tuple[WorkerConfig, ...]
     scheduler: SchedulerConfig = SchedulerConfig()
+    recovery: RecoveryConfig = RecoveryConfig()
     source: Path | None = None
 
     @property
@@ -127,6 +147,7 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
         model = ModelConfig(**data["model"])
         timing = Timing(**data.get("timing", {}))
         scheduler = SchedulerConfig(**data.get("scheduler", {}))
+        recovery = RecoveryConfig(**data.get("recovery", {}))
         c = data["coordinator"]
         coordinator = CoordinatorConfig(host=_host(c["host"]), port=int(c["port"]))
         workers = tuple(
@@ -143,17 +164,36 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
     except (KeyError, TypeError) as e:
         raise ConfigError(f"malformed config: {e}") from e
 
-    config = ClusterConfig(model, timing, coordinator, workers, scheduler, source)
+    config = ClusterConfig(model, timing, coordinator, workers, scheduler, recovery, source)
     validate(config)
     return config
 
 
-def with_overrides(config: ClusterConfig, microbatches: int | None = None) -> ClusterConfig:
-    if microbatches is None:
-        return config
-    if microbatches < 0:
-        raise ConfigError("microbatches must be >= 0")
-    return replace(config, scheduler=replace(config.scheduler, microbatches=microbatches))
+def with_overrides(config: ClusterConfig, microbatches: int | None = None,
+                   strategy: str | None = None,
+                   checkpoint_interval: int | None = None) -> ClusterConfig:
+    if microbatches is not None:
+        if microbatches < 0:
+            raise ConfigError("microbatches must be >= 0")
+        config = replace(config, scheduler=replace(config.scheduler, microbatches=microbatches))
+    rec = config.recovery
+    if strategy is not None:
+        rec = replace(rec, strategy=strategy)
+    if checkpoint_interval is not None:
+        rec = replace(rec, checkpoint_interval=checkpoint_interval)
+    if rec is not config.recovery:
+        config = replace(config, recovery=rec)
+        validate(config)
+    return config
+
+
+def checkpoint_root(config: ClusterConfig) -> Path:
+    """Where strategy B checkpoints go on this machine."""
+    import tempfile
+
+    path = (config.recovery.checkpoint_dir or os.environ.get("RELAYLM_CHECKPOINT_DIR")
+            or str(Path(tempfile.gettempdir()) / f"relaylm-ckpt-{os.getuid()}"))
+    return Path(path)
 
 
 def load(path: str | Path) -> ClusterConfig:
@@ -193,6 +233,12 @@ def validate(config: ClusterConfig) -> None:
         raise ConfigError("scheduler values must be positive (microbatches may be 0)")
     if s.replay not in REPLAY_MODES:
         raise ConfigError(f"scheduler.replay must be one of {REPLAY_MODES}")
+
+    r = config.recovery
+    if r.strategy not in STRATEGIES:
+        raise ConfigError(f"recovery.strategy must be one of {STRATEGIES}")
+    if r.checkpoint_interval < 1 or r.restart_wait_s < 0:
+        raise ConfigError("recovery.checkpoint_interval must be >= 1, restart_wait_s >= 0")
 
     stages = config.stages
     if not stages:

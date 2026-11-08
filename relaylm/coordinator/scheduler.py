@@ -8,13 +8,19 @@ Whenever a group's tokens come back, the group is rebuilt for the next iteration
 requests leave, waiting requests join (continuous batching), and survivors send their
 latest token. A new request's first iteration is its prefill (all prompt tokens).
 
-Recovery (strategy A): when the coordinator declares a failure it pauses the scheduler,
-which forgets every micro-batch in flight and rejects results of the old epoch. Once the
-new epoch is installed, resume() makes every running request rebuild its KV cache from
-the prompt: in "exact" mode one step at a time, feeding back the tokens already sent, so
+Recovery: when the coordinator declares a failure it pauses the scheduler, which forgets
+every micro-batch in flight and rejects results of the old epoch. Once the new epoch is
+installed, resume() restarts every running request from its restore point: the KV length
+every stage of the new pipeline holds for it (0 with strategy A, so the whole prompt
+again; a checkpoint with strategies B and C). From there the request rebuilds the rest of
+its cache: in "exact" mode one step at a time, feeding back the tokens already sent, so
 the cache is rebuilt by the same operations as before. Results for steps the client
 already has are compared with what was sent and dropped, so the client sees each token
 once and in order.
+
+A restore point L is a step boundary: after step n a request's KV holds prompt + n
+positions, so L = prompt + n means step n + 1 comes next. L can be at most
+prompt + generated - 1, because step n + 1 is fed generated token n.
 """
 
 from __future__ import annotations
@@ -68,7 +74,8 @@ class Request:
     # Next step to compute. Equal to len(generated) except while replaying after a
     # recovery, when it counts back up from 0.
     cursor: int = 0
-    prefill_replay: bool = False      # "prefill" replay: next iteration recomputes everything
+    prefill_replay: bool = False      # "prefill" replay: next iteration recomputes the rest
+    prefill_from: int = 0             # ...starting at this KV position
     recoveries: int = 0
     state: State = State.WAITING
     group: int | None = None
@@ -86,6 +93,7 @@ class Replay:
     started_at: float
     requests: int = 0                 # running requests that lost their KV cache
     tokens: int = 0                   # generated tokens to recompute
+    kept: int = 0                     # KV positions kept or restored instead
     recomputed: int = 0
     mismatches: int = 0               # recomputed tokens that differ from the sent ones
     pending: set = field(default_factory=set)   # requests not yet back where they were
@@ -153,9 +161,17 @@ class Scheduler:
             self._busy = [None] * self.settings.microbatches
             self._cv.notify_all()
 
-    def resume(self, epoch: int) -> Replay:
-        """Start scheduling under a new epoch. Every running request lost its KV cache on
-        every stage, so it starts again from the prompt (see the module docstring)."""
+    def running_lengths(self) -> dict[str, tuple[int, int]]:
+        """Running requests -> (prompt tokens, generated tokens), to pick restore points."""
+        with self._cv:
+            return {r.id: (len(r.prompt_ids), len(r.generated))
+                    for r in self._requests.values() if r.state is State.RUNNING}
+
+    def resume(self, epoch: int, restore: dict[str, int] | None = None) -> Replay:
+        """Start scheduling under a new epoch. `restore` maps running requests to the KV
+        length every stage still holds for them; missing ones start from the prompt (see
+        the module docstring)."""
+        restore = restore or {}
         released = []
         with self._cv:
             if epoch <= self._epoch:
@@ -175,16 +191,19 @@ class Scheduler:
                                  error=f"gave up after {MAX_RECOVERIES_PER_REQUEST} recoveries")
                     released.append(r.id)
                     continue
-                n = len(r.generated)
+                p, n = len(r.prompt_ids), len(r.generated)
+                kv = restore.get(r.id, 0)
+                if not p <= kv <= p + n - 1:
+                    kv = 0
+                first = kv - p + 1 if kv else 0     # first step to compute again
                 replay.requests += 1
-                replay.tokens += n
-                if n and self.settings.replay == "prefill":
-                    r.cursor, r.prefill_replay = n, True
+                replay.tokens += n - first
+                replay.kept += kv
+                r.cursor, r.prefill_replay, r.prefill_from = first, False, kv
+                if first < n:
                     replay.pending.add(r.id)
-                else:
-                    r.cursor, r.prefill_replay = 0, False
-                    if n:
-                        replay.pending.add(r.id)
+                    if self.settings.replay == "prefill":
+                        r.cursor, r.prefill_replay = n, True
             if not replay.pending:
                 replay.caught_up_at = now
             if replay.requests:
@@ -363,10 +382,11 @@ class Scheduler:
         for rid in self._groups[group]:
             r = self._requests[rid]
             n = r.cursor
-            if r.prefill_replay:       # prompt + every generated token in one pass
-                slot = pb.RequestSlot(request_id=rid, step=n,
-                                      num_tokens=len(r.prompt_ids) + n, kv_length=0)
-                tokens += r.prompt_ids + r.generated
+            if r.prefill_replay:       # everything after the restore point in one pass
+                end = len(r.prompt_ids) + n
+                slot = pb.RequestSlot(request_id=rid, step=n, num_tokens=end - r.prefill_from,
+                                      kv_length=r.prefill_from)
+                tokens += (r.prompt_ids + r.generated)[r.prefill_from:end]
             elif n == 0:
                 slot = pb.RequestSlot(request_id=rid, step=0, num_tokens=len(r.prompt_ids),
                                       kv_length=0)

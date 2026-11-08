@@ -115,9 +115,22 @@ message HeartbeatReply {
 
 // ---------------------------------------------------------------- configuration
 
-// Installs a new epoch on one stage. The worker loads the layer range if it doesn't hold
-// it yet (a promoted spare), drops its whole KV cache (strategy A: requests are replayed
-// from the prompt), and from then on accepts only batches of this epoch.
+// How many KV positions of a request someone holds, or should keep.
+message KVLength {
+  string request_id = 1;
+  uint32 kv_length = 2;              // positions [0, kv_length)
+}
+
+// Installs a new epoch on one worker. From then on it accepts only messages of this epoch.
+//
+// role "stage": the worker serves [layer_start, layer_end), loading the layers if it
+// doesn't hold them yet (a promoted spare). Its KV cache keeps exactly the requests in
+// `keep`, each cut to kv_length positions; everything else is dropped. A survivor cuts its
+// own cache; with `restore` (a replacement) the cache is filled from the worker's
+// checkpoints instead: host RAM on the standby (strategy C), local disk on a restarted
+// stage (strategy B). An empty `keep` drops the whole cache (strategy A).
+//
+// role "standby": the worker serves no layers and accepts KV checkpoints of this epoch.
 message ReconfigureRequest {
   uint64 epoch = 1;                  // new epoch; strictly greater than any earlier one
   string worker_id = 2;
@@ -128,6 +141,12 @@ message ReconfigureRequest {
   bool is_first = 7;
   bool is_last = 8;
   string coordinator = 9;            // where the last stage sends TokenResult
+  repeated KVLength keep = 10;       // every running request, with the KV length to keep
+  bool restore = 11;                 // fill the KV of `keep` from this worker's checkpoints
+  string checkpoint_to = 12;         // strategy C: stream KV checkpoints to this standby
+  uint32 checkpoint_interval = 13;   // checkpoint after every k-th step (0 = never)
+  bool checkpoint_local = 14;        // strategy B: write KV checkpoints to local disk
+  string run_id = 15;                // checkpoints of other runs are never restored
 }
 
 message ReleaseRequest {
@@ -148,6 +167,31 @@ message CheckpointKV {
   uint32 token_end = 8;
   Tensor keys = 9;                   // [layers, kv_heads, tokens, head_dim]
   Tensor values = 10;
+}
+
+// Several checkpoint pieces in one call. A piece is stored only if it continues (or
+// overlaps) what the standby already holds, so the stored KV is always a prefix.
+message CheckpointBatch {
+  uint64 epoch = 1;
+  string from_worker = 2;
+  string run_id = 3;
+  repeated CheckpointKV pieces = 4;
+}
+
+message CheckpointReply {
+  bool accepted = 1;                 // false: wrong epoch or run, nothing was stored
+  uint64 current_epoch = 2;
+  repeated KVLength held = 3;        // per request in the batch: positions held now
+}
+
+message CheckpointQuery {
+  uint32 layer_start = 1;
+  uint32 layer_end = 2;
+  string run_id = 3;
+}
+
+message CheckpointList {
+  repeated KVLength held = 1;        // per request: KV positions this worker can restore
 }
 
 // ---------------------------------------------------------------- status (tests, launcher)
@@ -181,6 +225,11 @@ message RecoveryEvent {
   uint32 replayed_requests = 8;
   uint32 replayed_tokens = 9;        // generated tokens recomputed by the replay
   uint32 replay_mismatches = 10;     // recomputed tokens that differ from the ones already sent
+  string strategy = 12;              // "A", "B" or "C"
+  uint64 kept_tokens = 13;           // KV positions kept or restored instead of recomputed,
+                                     // summed over requests
+  double checkpoint_query_s = 14;    // asking replacements which checkpoints they hold
+  bool planned = 15;                 // nothing failed: e.g. a new standby was armed
 }
 
 message StatusReply {
@@ -189,6 +238,9 @@ message StatusReply {
   repeated string pipeline = 3;      // worker id serving each stage, first to last
   repeated RecoveryEvent recoveries = 4;
   map<string, uint64> counters = 5;  // scheduler counters (tokens, stale results rejected, ...)
+  string standby = 6;                // worker keeping KV checkpoints (strategy C), if any
+  string strategy = 7;
+  string run_id = 8;
 }
 
 // ---------------------------------------------------------------- services
@@ -208,6 +260,10 @@ service Stage {
   rpc Release(ReleaseRequest) returns (Ack);
 }
 
+// Every worker runs this service: the standby keeps checkpoints in host RAM, and any worker
+// can say which checkpoints it holds (RAM, or local disk for strategy B).
 service Standby {
-  rpc StreamCheckpoints(stream CheckpointKV) returns (Ack);
+  rpc StreamCheckpoints(stream CheckpointKV) returns (Ack);   // unused: see PutCheckpoints
+  rpc PutCheckpoints(CheckpointBatch) returns (CheckpointReply);
+  rpc ListCheckpoints(CheckpointQuery) returns (CheckpointList);
 }

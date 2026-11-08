@@ -141,8 +141,16 @@ class HeartbeatReply(_message.Message):
     reason: str
     def __init__(self, accepted: bool = ..., lease_ms: _Optional[int] = ..., current_epoch: _Optional[int] = ..., reason: _Optional[str] = ...) -> None: ...
 
+class KVLength(_message.Message):
+    __slots__ = ("request_id", "kv_length")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    KV_LENGTH_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    kv_length: int
+    def __init__(self, request_id: _Optional[str] = ..., kv_length: _Optional[int] = ...) -> None: ...
+
 class ReconfigureRequest(_message.Message):
-    __slots__ = ("epoch", "worker_id", "role", "layer_start", "layer_end", "next_hop", "is_first", "is_last", "coordinator")
+    __slots__ = ("epoch", "worker_id", "role", "layer_start", "layer_end", "next_hop", "is_first", "is_last", "coordinator", "keep", "restore", "checkpoint_to", "checkpoint_interval", "checkpoint_local", "run_id")
     EPOCH_FIELD_NUMBER: _ClassVar[int]
     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
@@ -152,6 +160,12 @@ class ReconfigureRequest(_message.Message):
     IS_FIRST_FIELD_NUMBER: _ClassVar[int]
     IS_LAST_FIELD_NUMBER: _ClassVar[int]
     COORDINATOR_FIELD_NUMBER: _ClassVar[int]
+    KEEP_FIELD_NUMBER: _ClassVar[int]
+    RESTORE_FIELD_NUMBER: _ClassVar[int]
+    CHECKPOINT_TO_FIELD_NUMBER: _ClassVar[int]
+    CHECKPOINT_INTERVAL_FIELD_NUMBER: _ClassVar[int]
+    CHECKPOINT_LOCAL_FIELD_NUMBER: _ClassVar[int]
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
     epoch: int
     worker_id: str
     role: str
@@ -161,7 +175,13 @@ class ReconfigureRequest(_message.Message):
     is_first: bool
     is_last: bool
     coordinator: str
-    def __init__(self, epoch: _Optional[int] = ..., worker_id: _Optional[str] = ..., role: _Optional[str] = ..., layer_start: _Optional[int] = ..., layer_end: _Optional[int] = ..., next_hop: _Optional[str] = ..., is_first: bool = ..., is_last: bool = ..., coordinator: _Optional[str] = ...) -> None: ...
+    keep: _containers.RepeatedCompositeFieldContainer[KVLength]
+    restore: bool
+    checkpoint_to: str
+    checkpoint_interval: int
+    checkpoint_local: bool
+    run_id: str
+    def __init__(self, epoch: _Optional[int] = ..., worker_id: _Optional[str] = ..., role: _Optional[str] = ..., layer_start: _Optional[int] = ..., layer_end: _Optional[int] = ..., next_hop: _Optional[str] = ..., is_first: bool = ..., is_last: bool = ..., coordinator: _Optional[str] = ..., keep: _Optional[_Iterable[_Union[KVLength, _Mapping]]] = ..., restore: bool = ..., checkpoint_to: _Optional[str] = ..., checkpoint_interval: _Optional[int] = ..., checkpoint_local: bool = ..., run_id: _Optional[str] = ...) -> None: ...
 
 class ReleaseRequest(_message.Message):
     __slots__ = ("epoch", "request_ids")
@@ -195,6 +215,44 @@ class CheckpointKV(_message.Message):
     values: Tensor
     def __init__(self, epoch: _Optional[int] = ..., from_worker: _Optional[str] = ..., request_id: _Optional[str] = ..., step: _Optional[int] = ..., layer_start: _Optional[int] = ..., layer_end: _Optional[int] = ..., token_start: _Optional[int] = ..., token_end: _Optional[int] = ..., keys: _Optional[_Union[Tensor, _Mapping]] = ..., values: _Optional[_Union[Tensor, _Mapping]] = ...) -> None: ...
 
+class CheckpointBatch(_message.Message):
+    __slots__ = ("epoch", "from_worker", "run_id", "pieces")
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    FROM_WORKER_FIELD_NUMBER: _ClassVar[int]
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    PIECES_FIELD_NUMBER: _ClassVar[int]
+    epoch: int
+    from_worker: str
+    run_id: str
+    pieces: _containers.RepeatedCompositeFieldContainer[CheckpointKV]
+    def __init__(self, epoch: _Optional[int] = ..., from_worker: _Optional[str] = ..., run_id: _Optional[str] = ..., pieces: _Optional[_Iterable[_Union[CheckpointKV, _Mapping]]] = ...) -> None: ...
+
+class CheckpointReply(_message.Message):
+    __slots__ = ("accepted", "current_epoch", "held")
+    ACCEPTED_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    HELD_FIELD_NUMBER: _ClassVar[int]
+    accepted: bool
+    current_epoch: int
+    held: _containers.RepeatedCompositeFieldContainer[KVLength]
+    def __init__(self, accepted: bool = ..., current_epoch: _Optional[int] = ..., held: _Optional[_Iterable[_Union[KVLength, _Mapping]]] = ...) -> None: ...
+
+class CheckpointQuery(_message.Message):
+    __slots__ = ("layer_start", "layer_end", "run_id")
+    LAYER_START_FIELD_NUMBER: _ClassVar[int]
+    LAYER_END_FIELD_NUMBER: _ClassVar[int]
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
+    layer_start: int
+    layer_end: int
+    run_id: str
+    def __init__(self, layer_start: _Optional[int] = ..., layer_end: _Optional[int] = ..., run_id: _Optional[str] = ...) -> None: ...
+
+class CheckpointList(_message.Message):
+    __slots__ = ("held",)
+    HELD_FIELD_NUMBER: _ClassVar[int]
+    held: _containers.RepeatedCompositeFieldContainer[KVLength]
+    def __init__(self, held: _Optional[_Iterable[_Union[KVLength, _Mapping]]] = ...) -> None: ...
+
 class StatusRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
@@ -222,7 +280,7 @@ class WorkerStatus(_message.Message):
     def __init__(self, worker_id: _Optional[str] = ..., role: _Optional[str] = ..., address: _Optional[str] = ..., gpu_name: _Optional[str] = ..., state: _Optional[str] = ..., heartbeats: _Optional[int] = ..., lease_remaining_ms: _Optional[int] = ..., last_heartbeat_age_ms: _Optional[int] = ..., incarnation: _Optional[int] = ...) -> None: ...
 
 class RecoveryEvent(_message.Message):
-    __slots__ = ("epoch", "reason", "replaced", "detect_s", "reconfigure_s", "wait_s", "catch_up_s", "caught_up", "replayed_requests", "replayed_tokens", "replay_mismatches")
+    __slots__ = ("epoch", "reason", "replaced", "detect_s", "reconfigure_s", "wait_s", "catch_up_s", "caught_up", "replayed_requests", "replayed_tokens", "replay_mismatches", "strategy", "kept_tokens", "checkpoint_query_s", "planned")
     EPOCH_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
     REPLACED_FIELD_NUMBER: _ClassVar[int]
@@ -234,6 +292,10 @@ class RecoveryEvent(_message.Message):
     REPLAYED_REQUESTS_FIELD_NUMBER: _ClassVar[int]
     REPLAYED_TOKENS_FIELD_NUMBER: _ClassVar[int]
     REPLAY_MISMATCHES_FIELD_NUMBER: _ClassVar[int]
+    STRATEGY_FIELD_NUMBER: _ClassVar[int]
+    KEPT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    CHECKPOINT_QUERY_S_FIELD_NUMBER: _ClassVar[int]
+    PLANNED_FIELD_NUMBER: _ClassVar[int]
     epoch: int
     reason: str
     replaced: _containers.RepeatedScalarFieldContainer[str]
@@ -245,10 +307,14 @@ class RecoveryEvent(_message.Message):
     replayed_requests: int
     replayed_tokens: int
     replay_mismatches: int
-    def __init__(self, epoch: _Optional[int] = ..., reason: _Optional[str] = ..., replaced: _Optional[_Iterable[str]] = ..., detect_s: _Optional[float] = ..., reconfigure_s: _Optional[float] = ..., wait_s: _Optional[float] = ..., catch_up_s: _Optional[float] = ..., caught_up: bool = ..., replayed_requests: _Optional[int] = ..., replayed_tokens: _Optional[int] = ..., replay_mismatches: _Optional[int] = ...) -> None: ...
+    strategy: str
+    kept_tokens: int
+    checkpoint_query_s: float
+    planned: bool
+    def __init__(self, epoch: _Optional[int] = ..., reason: _Optional[str] = ..., replaced: _Optional[_Iterable[str]] = ..., detect_s: _Optional[float] = ..., reconfigure_s: _Optional[float] = ..., wait_s: _Optional[float] = ..., catch_up_s: _Optional[float] = ..., caught_up: bool = ..., replayed_requests: _Optional[int] = ..., replayed_tokens: _Optional[int] = ..., replay_mismatches: _Optional[int] = ..., strategy: _Optional[str] = ..., kept_tokens: _Optional[int] = ..., checkpoint_query_s: _Optional[float] = ..., planned: bool = ...) -> None: ...
 
 class StatusReply(_message.Message):
-    __slots__ = ("epoch", "workers", "pipeline", "recoveries", "counters")
+    __slots__ = ("epoch", "workers", "pipeline", "recoveries", "counters", "standby", "strategy", "run_id")
     class CountersEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -261,9 +327,15 @@ class StatusReply(_message.Message):
     PIPELINE_FIELD_NUMBER: _ClassVar[int]
     RECOVERIES_FIELD_NUMBER: _ClassVar[int]
     COUNTERS_FIELD_NUMBER: _ClassVar[int]
+    STANDBY_FIELD_NUMBER: _ClassVar[int]
+    STRATEGY_FIELD_NUMBER: _ClassVar[int]
+    RUN_ID_FIELD_NUMBER: _ClassVar[int]
     epoch: int
     workers: _containers.RepeatedCompositeFieldContainer[WorkerStatus]
     pipeline: _containers.RepeatedScalarFieldContainer[str]
     recoveries: _containers.RepeatedCompositeFieldContainer[RecoveryEvent]
     counters: _containers.ScalarMap[str, int]
-    def __init__(self, epoch: _Optional[int] = ..., workers: _Optional[_Iterable[_Union[WorkerStatus, _Mapping]]] = ..., pipeline: _Optional[_Iterable[str]] = ..., recoveries: _Optional[_Iterable[_Union[RecoveryEvent, _Mapping]]] = ..., counters: _Optional[_Mapping[str, int]] = ...) -> None: ...
+    standby: str
+    strategy: str
+    run_id: str
+    def __init__(self, epoch: _Optional[int] = ..., workers: _Optional[_Iterable[_Union[WorkerStatus, _Mapping]]] = ..., pipeline: _Optional[_Iterable[str]] = ..., recoveries: _Optional[_Iterable[_Union[RecoveryEvent, _Mapping]]] = ..., counters: _Optional[_Mapping[str, int]] = ..., standby: _Optional[str] = ..., strategy: _Optional[str] = ..., run_id: _Optional[str] = ...) -> None: ...

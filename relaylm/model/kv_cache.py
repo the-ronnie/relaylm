@@ -70,11 +70,45 @@ class KVCache:
         seq.lengths[layer] = new
         return seq.keys[layer][:, :, :new], seq.values[layer][:, :, :new]
 
+    def truncate(self, request_id: str, length: int) -> None:
+        """Keep only positions [0, length) (after a recovery the rest is recomputed)."""
+        seq = self._seqs[request_id]
+        if length > min(seq.lengths):
+            raise ValueError(f"{request_id}: holds {min(seq.lengths)} positions, "
+                             f"asked to keep {length}")
+        seq.lengths = [length] * self.num_layers
+
+    def export(self, request_id: str, start: int, end: int):
+        """Copies of positions [start, end) of every layer: keys, values of shape
+        [layers, kv_heads, end - start, head_dim], on the cache's device."""
+        import torch
+
+        seq = self._seqs[request_id]
+        if end > min(seq.lengths):
+            raise ValueError(f"{request_id}: holds {min(seq.lengths)} positions, not {end}")
+        keys = torch.stack([k[0, :, start:end] for k in seq.keys])
+        values = torch.stack([v[0, :, start:end] for v in seq.values])
+        return keys, values
+
+    def load(self, request_id: str, keys, values) -> None:
+        """Start a request from saved KV: keys, values [layers, kv_heads, n, head_dim]."""
+        if keys.shape[0] != self.num_layers:
+            raise ValueError(f"checkpoint has {keys.shape[0]} layers, cache {self.num_layers}")
+        self.start(request_id)
+        if keys.shape[2] == 0:
+            return
+        for li in range(self.num_layers):
+            self.append(request_id, li, keys[li][None].to(self.device, self.dtype),
+                        values[li][None].to(self.device, self.dtype))
+
     def release(self, request_id: str) -> bool:
         return self._seqs.pop(request_id, None) is not None
 
     def request_ids(self) -> list[str]:
         return list(self._seqs)
+
+    def clear(self) -> None:
+        self._seqs.clear()
 
     def bytes_used(self) -> int:
         total = 0

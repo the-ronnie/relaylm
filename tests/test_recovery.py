@@ -47,10 +47,10 @@ def wait_for(predicate, timeout=10.0):
 
 class LocalCluster:
     def __init__(self, tiny_ckpt, microbatches=0, step_timeout=30.0, replay="exact",
-                 skip=(), lease=0.6, margin=0.2):
+                 skip=(), lease=0.6, margin=0.2, recovery=None):
         self.config = make_config(tiny_ckpt, heartbeat=0.1, lease=lease, margin=margin,
                                   microbatches=microbatches, step_timeout=step_timeout,
-                                  replay=replay, max_new_tokens=MAX_NEW)
+                                  replay=replay, max_new_tokens=MAX_NEW, recovery=recovery)
         self.coordinator = Coordinator(self.config)
         self.coordinator.start()
         self.workers = {}
@@ -106,10 +106,13 @@ def reference(hf):
 
 
 @pytest.fixture
-def make_cluster(tiny_ckpt):
+def make_cluster(tiny_ckpt, tmp_path):
     made = []
 
-    def make(**kw):
+    def make(strategy=None, interval=4, **kw):
+        if strategy is not None:
+            kw["recovery"] = {"strategy": strategy, "checkpoint_interval": interval,
+                              "checkpoint_dir": str(tmp_path / f"ckpt{len(made)}")}
         c = LocalCluster(tiny_ckpt, **kw)
         made.append(c)
         return c

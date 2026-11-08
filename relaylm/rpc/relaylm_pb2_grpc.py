@@ -477,7 +477,9 @@ class Stage(object):
 
 
 class StandbyStub(object):
-    """Missing associated documentation comment in .proto file."""
+    """Every worker runs this service: the standby keeps checkpoints in host RAM, and any worker
+    can say which checkpoints it holds (RAM, or local disk for strategy B).
+    """
 
     def __init__(self, channel):
         """Constructor.
@@ -490,12 +492,37 @@ class StandbyStub(object):
                 request_serializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointKV.SerializeToString,
                 response_deserializer=relaylm_dot_rpc_dot_relaylm__pb2.Ack.FromString,
                 _registered_method=True)
+        self.PutCheckpoints = channel.unary_unary(
+                '/relaylm.rpc.Standby/PutCheckpoints',
+                request_serializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointBatch.SerializeToString,
+                response_deserializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointReply.FromString,
+                _registered_method=True)
+        self.ListCheckpoints = channel.unary_unary(
+                '/relaylm.rpc.Standby/ListCheckpoints',
+                request_serializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointQuery.SerializeToString,
+                response_deserializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointList.FromString,
+                _registered_method=True)
 
 
 class StandbyServicer(object):
-    """Missing associated documentation comment in .proto file."""
+    """Every worker runs this service: the standby keeps checkpoints in host RAM, and any worker
+    can say which checkpoints it holds (RAM, or local disk for strategy B).
+    """
 
     def StreamCheckpoints(self, request_iterator, context):
+        """unused: see PutCheckpoints
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PutCheckpoints(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListCheckpoints(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -509,6 +536,16 @@ def add_StandbyServicer_to_server(servicer, server):
                     request_deserializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointKV.FromString,
                     response_serializer=relaylm_dot_rpc_dot_relaylm__pb2.Ack.SerializeToString,
             ),
+            'PutCheckpoints': grpc.unary_unary_rpc_method_handler(
+                    servicer.PutCheckpoints,
+                    request_deserializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointBatch.FromString,
+                    response_serializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointReply.SerializeToString,
+            ),
+            'ListCheckpoints': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListCheckpoints,
+                    request_deserializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointQuery.FromString,
+                    response_serializer=relaylm_dot_rpc_dot_relaylm__pb2.CheckpointList.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'relaylm.rpc.Standby', rpc_method_handlers)
@@ -518,7 +555,9 @@ def add_StandbyServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class Standby(object):
-    """Missing associated documentation comment in .proto file."""
+    """Every worker runs this service: the standby keeps checkpoints in host RAM, and any worker
+    can say which checkpoints it holds (RAM, or local disk for strategy B).
+    """
 
     @staticmethod
     def StreamCheckpoints(request_iterator,
@@ -537,6 +576,60 @@ class Standby(object):
             '/relaylm.rpc.Standby/StreamCheckpoints',
             relaylm_dot_rpc_dot_relaylm__pb2.CheckpointKV.SerializeToString,
             relaylm_dot_rpc_dot_relaylm__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PutCheckpoints(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/relaylm.rpc.Standby/PutCheckpoints',
+            relaylm_dot_rpc_dot_relaylm__pb2.CheckpointBatch.SerializeToString,
+            relaylm_dot_rpc_dot_relaylm__pb2.CheckpointReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListCheckpoints(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/relaylm.rpc.Standby/ListCheckpoints',
+            relaylm_dot_rpc_dot_relaylm__pb2.CheckpointQuery.SerializeToString,
+            relaylm_dot_rpc_dot_relaylm__pb2.CheckpointList.FromString,
             options,
             channel_credentials,
             insecure,

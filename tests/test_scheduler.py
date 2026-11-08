@@ -245,6 +245,73 @@ def test_prefill_replay_recomputes_everything_in_one_iteration(stop_after):
     assert [e.token_id for e in events(r)] == [9, 8, 7]
 
 
+def generate_steps(s, pipe, r, tokens):
+    """Answer the request's first len(tokens) iterations; returns the batch now in flight."""
+    for i, t in enumerate(tokens):
+        answer(s, pipe.wait_batches(i + 1)[i], {r.id: t})
+    return pipe.wait_batches(len(tokens) + 1)[len(tokens)]
+
+
+def test_resume_from_a_restore_point_replays_only_the_rest(stop_after):
+    s, pipe = make(max_requests=8)
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=10)
+    s.submit(r)
+    generate_steps(s, pipe, r, [9, 8, 7, 6, 5])             # 5 tokens; step 5 in flight
+    assert s.running_lengths() == {"a": (2, 5)}
+    s.pause()
+    replay = s.resume(2, {"a": 4})                          # KV of prompt + 2 steps kept
+    assert (replay.tokens, replay.kept) == (2, 4)           # steps 3 and 4 recomputed
+    b = pipe.wait_batches(7)[6]
+    assert slots_of(b) == [(3, 1, 4)] and tokens_of(b) == [7]
+    answer(s, b, {"a": 6})
+    b = pipe.wait_batches(8)[7]
+    assert slots_of(b) == [(4, 1, 5)] and tokens_of(b) == [6]
+    answer(s, b, {"a": 5})
+    assert replay.caught_up_at is not None and replay.mismatches == 0
+    b = pipe.wait_batches(9)[8]
+    assert slots_of(b) == [(5, 1, 6)] and tokens_of(b) == [5]   # back where it was
+    assert [e.token_id for e in events(r)] == [9, 8, 7, 6, 5]   # nothing sent twice
+
+
+def test_latest_possible_restore_point_needs_no_replay(stop_after):
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=10)
+    s.submit(r)
+    generate_steps(s, pipe, r, [9, 8, 7])
+    s.pause()
+    replay = s.resume(2, {"a": 4})                          # prompt + 3 - 1: all but the last
+    assert replay.tokens == 0 and replay.caught_up_at is not None
+    assert slots_of(pipe.wait_batches(5)[4]) == [(3, 1, 4)]  # the next new step
+
+
+def test_impossible_restore_point_means_from_the_prompt(stop_after):
+    s, pipe = make()
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=10)
+    s.submit(r)
+    generate_steps(s, pipe, r, [9, 8])
+    s.pause()
+    replay = s.resume(2, {"a": 4})                          # step 3 would need token 3
+    assert replay.tokens == 2 and replay.kept == 0
+    assert slots_of(pipe.wait_batches(4)[3]) == [(0, 2, 0)]
+
+
+def test_prefill_replay_from_a_restore_point(stop_after):
+    s, pipe = make(replay="prefill")
+    stop_after(s)
+    r = Request("a", [5, 6], max_new_tokens=10)
+    s.submit(r)
+    generate_steps(s, pipe, r, [9, 8, 7, 6])
+    s.pause()
+    s.resume(2, {"a": 3})                                   # KV of prompt + step 1
+    b = pipe.wait_batches(6)[5]
+    assert slots_of(b) == [(4, 3, 3)] and tokens_of(b) == [8, 7, 6]
+    answer(s, b, {"a": 5})
+    assert [e.token_id for e in events(r)] == [9, 8, 7, 6, 5]
+
+
 def test_request_without_tokens_just_prefills_again(stop_after):
     s, pipe = make()
     stop_after(s)

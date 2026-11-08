@@ -3,8 +3,9 @@
     python -m relaylm.stage.server --config configs/local.toml --worker stage0
 
 A stage loads its layer range at startup, then waits for the coordinator to configure it.
-The standby starts without weights; if the coordinator gives it a failed stage's layer
-range, it loads that range then (strategy A). It gets the full model in Phase 3.
+The standby loads every layer at startup (recovery.standby_preload), so it can take over
+any stage's range without loading anything, and keeps the KV checkpoints stages stream
+to it (strategy C). Every stage can write its own checkpoints to local disk (strategy B).
 
 If the coordinator rejects this process's heartbeat (it was declared failed, for example
 after a pause longer than its lease), the worker stops taking work and exits with code 3,
@@ -29,6 +30,7 @@ from relaylm import log as relaylog
 from relaylm.channels import SERVER_OPTIONS, channel
 from relaylm.rpc import relaylm_pb2 as pb
 from relaylm.rpc import relaylm_pb2_grpc as pb_grpc
+from relaylm.stage.checkpoints import DiskStore
 from relaylm.stage.runtime import StageRuntime
 
 log = logging.getLogger("stage")
@@ -55,8 +57,17 @@ class StageService(pb_grpc.StageServicer):
 
 
 class StandbyService(pb_grpc.StandbyServicer):
+    def __init__(self, runtime: StageRuntime):
+        self.runtime = runtime
+
     def StreamCheckpoints(self, request_iterator, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "checkpoint streaming is added in Phase 3")
+        context.abort(grpc.StatusCode.UNIMPLEMENTED, "use PutCheckpoints")
+
+    def PutCheckpoints(self, request, context):
+        return self.runtime.put_checkpoints(request)
+
+    def ListCheckpoints(self, request, context):
+        return self.runtime.list_checkpoints(request)
 
 
 class Heartbeater:
@@ -157,47 +168,64 @@ class Worker:
                  coordinator_address: str | None = None, gpu_name: str | None = None,
                  load_model: bool = True):
         self.spec = config.worker(worker_id)
-        model, loader = None, None
+        model, loader, disk, pin = None, None, None, False
         if load_model:
-            loader, detected = self._make_loader(config)
+            loader, detected, model_spec, device = self._make_loader(config)
             gpu_name = gpu_name or detected
+            pin = device.type == "cuda"
             if self.spec.role == "stage":
                 start = time.perf_counter()
                 model = loader(*self.spec.layers)
                 log.info("%s loaded layers %s on %s in %.1fs", self.spec.id,
                          list(self.spec.layers), detected, time.perf_counter() - start)
+            disk = DiskStore(cfg.checkpoint_root(config), worker_id, model_spec.num_kv_heads,
+                             model_spec.head_dim)
         elif gpu_name is None:
             gpu_name = pick_device()[1]
-        self.runtime = StageRuntime(worker_id, model, loader)
+        self.runtime = StageRuntime(worker_id, model, loader, disk=disk, pin_memory=pin)
 
         self._port = self.spec.port if port is None else port
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16),
                                    options=SERVER_OPTIONS)
         pb_grpc.add_StageServicer_to_server(StageService(self.runtime), self._server)
-        if self.spec.role == "standby":
-            pb_grpc.add_StandbyServicer_to_server(StandbyService(), self._server)
+        pb_grpc.add_StandbyServicer_to_server(StandbyService(self.runtime), self._server)
         self.heartbeater = Heartbeater(
             coordinator_address or config.coordinator.address, self.spec,
             config.timing.heartbeat_interval_s, gpu_name or "unknown",
         )
-        self.heartbeater.epoch_seen = lambda: self.runtime.epoch
+        self.heartbeater.epoch_seen = lambda: self.runtime.epoch_seen
         self.heartbeater.on_fenced = self.runtime.fence
         self.port: int | None = None
 
     def _make_loader(self, config: cfg.ClusterConfig):
         from relaylm.determinism import enable_determinism
         from relaylm.model.qwen2 import StageModel
-        from relaylm.model.spec import resolve_model_dir
+        from relaylm.model.spec import ModelSpec, resolve_model_dir
+        from relaylm.model.weights import load_tensors, stage_tensor_names
 
         enable_determinism(0)
         device, detected = pick_device()
         set_torch_threads(config, self.spec, device)
         model_dir = resolve_model_dir(config.model.name, config.model.revision)
+        spec = ModelSpec.from_dir(model_dir)
 
-        def load(layer_start: int, layer_end: int) -> StageModel:
-            return StageModel.load(model_dir, layer_start, layer_end, device)
+        if self.spec.role == "standby" and config.recovery.standby_preload:
+            import torch
 
-        return load, detected
+            start = time.perf_counter()
+            names = stage_tensor_names(0, spec.num_layers, spec.num_layers,
+                                       spec.tie_word_embeddings)
+            weights = load_tensors(model_dir, names, torch.float32, device)
+            log.info("%s preloaded all %d layers on %s in %.1fs", self.spec.id,
+                     spec.num_layers, detected, time.perf_counter() - start)
+
+            def load(layer_start: int, layer_end: int) -> StageModel:
+                return StageModel(spec, layer_start, layer_end, weights, device)
+        else:
+            def load(layer_start: int, layer_end: int) -> StageModel:
+                return StageModel.load(model_dir, layer_start, layer_end, device)
+
+        return load, detected, spec, device
 
     @property
     def fenced(self) -> threading.Event:
