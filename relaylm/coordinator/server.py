@@ -471,8 +471,10 @@ class Coordinator:
                                         before=list(self.pipeline), planned=planned)
                 first = True
             else:
+                # detect_s stays the first reason's: that one started the recovery. (A lease
+                # that runs out after the first stage already refused a send would otherwise
+                # report seconds of detection for a failure noticed at once.)
                 self._broken.reasons.append(reason)
-                self._broken.detect_s = max(self._broken.detect_s, detect_s)
                 self._broken.planned &= planned
                 self._broken.changed = True
                 self._retry_at = 0.0     # news (e.g. a lease ran out): try again at once
