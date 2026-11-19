@@ -172,8 +172,14 @@ class Session:
     def __enter__(self) -> "Session":
         self.cluster.start()
         if self.peer:
-            self.peer.start(self.config_path, self.cluster.log_dir / "tail", self.strategy,
-                            self.interval, self.restart, hosts=[self.peer.host])
+            try:
+                self.peer.start(self.config_path, self.cluster.log_dir / "tail", self.strategy,
+                                self.interval, self.restart, hosts=[self.peer.host])
+            except BaseException:
+                # __exit__ does not run when __enter__ raises: stop what already started,
+                # or its processes keep their ports and the next session cannot bind them.
+                self.stop()
+                raise
         ready, crashed = self.cluster.wait_ready(self.ready_timeout_s)
         if not ready:
             fenced = self.fenced()

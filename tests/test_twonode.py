@@ -111,3 +111,38 @@ def test_one_cluster_across_two_launchers(tmp_path, tiny_ckpt):
         head.stop()
         peer.close()
     thread.join(timeout=10)
+
+
+def test_a_session_stops_its_own_processes_when_the_tail_cannot_start(tmp_path, tiny_ckpt,
+                                                                      monkeypatch):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import experiments
+
+    config = tmp_path / "cluster.toml"
+    config.write_text(to_toml(config_dict(tiny_ckpt, heartbeat=0.1, lease=1.0, margin=0.3,
+                                          ports=[free_port() for _ in range(5)])))
+
+    class BrokenTail:
+        host = OTHER
+        stopped = False
+
+        def start(self, *args, **kwargs):
+            raise RuntimeError("tail start failed")
+
+        def stop(self):
+            self.stopped = True
+
+        def restarts(self):
+            return []
+
+    monkeypatch.chdir(tmp_path)          # the session logs under ./logs
+    tail = BrokenTail()
+    session = experiments.Session(config, "broken", restart=False, peer=tail)
+    with pytest.raises(RuntimeError, match="tail start failed"):
+        with session:
+            pass
+    procs = session.cluster.procs
+    assert procs and all(p.poll() is not None for p in procs.values())
+    assert tail.stopped
