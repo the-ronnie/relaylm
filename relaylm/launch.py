@@ -20,6 +20,10 @@ its per-method counts go to <log-dir>/proxy_stats.json.
 
 GPU assignment: a worker's `gpu` is an index into the GPUs this launcher can see. If
 CUDA_VISIBLE_DEVICES is already set (SLURM does this), the index picks from that list.
+
+Several machines: give every process its host in the config and run the launcher on
+each machine with --local-only; it starts only the processes whose host is this machine
+(only_hosts in code). See relaylm/twonode.py.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import argparse
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -57,6 +62,12 @@ def gpu_env(worker: cfg.WorkerConfig, base: dict[str, str]) -> dict[str, str]:
     else:
         env["CUDA_VISIBLE_DEVICES"] = str(worker.gpu)
     return env
+
+
+def local_names() -> set[str]:
+    """Names a config may use for this machine (the configs use hostnames)."""
+    name = socket.gethostname()
+    return {"localhost", "127.0.0.1", "::1", name, name.split(".")[0], socket.getfqdn()}
 
 
 def query_status(address: str, timeout_s: float = 5.0) -> pb.StatusReply:
@@ -117,7 +128,7 @@ class Cluster:
                  microbatches: int | None = None, quiet: bool = False,
                  restart: bool = False, restart_delay_s: float = 0.5,
                  strategy: str | None = None, checkpoint_interval: int | None = None,
-                 wal: str | None = None):
+                 wal: str | None = None, only_hosts=None):
         self.config_path = str(Path(config_path).resolve())
         self.config = cfg.with_overrides(cfg.load(self.config_path), microbatches,
                                          strategy, checkpoint_interval)
@@ -126,6 +137,9 @@ class Cluster:
         self.checkpoint_interval = checkpoint_interval
         self.wal = wal if wal is not None else self.config.coordinator.wal
         self.log_dir = Path(log_dir or f"logs/{datetime.now():%Y%m%d-%H%M%S}")
+        # Start only the processes placed on these hosts (the rest run under another
+        # launcher on another machine); None = all of them.
+        self.only_hosts = set(only_hosts) if only_hosts is not None else None
         self.quiet = quiet
         self.restart = restart
         self.restart_delay_s = restart_delay_s
@@ -153,13 +167,18 @@ class Cluster:
         if self.wal:
             coord += ["--wal", str(self.wal)]
         commands = []
-        if self.config.proxy.targets:
+        here = lambda host: self.only_hosts is None or host in self.only_hosts  # noqa: E731
+        with_coordinator = here(self.config.coordinator.host)
+        if self.config.proxy.targets and with_coordinator:
             commands.append(("proxy", [sys.executable, "-m", "relaylm.proxy", "--config",
                                        self.config_path, "--stats",
                                        str(self.log_dir / "proxy_stats.json")],
                              dict(os.environ, CUDA_VISIBLE_DEVICES="")))
-        commands.append(("coordinator", coord, dict(os.environ)))
+        if with_coordinator:
+            commands.append(("coordinator", coord, dict(os.environ)))
         for w in self.config.workers:
+            if not here(w.host):
+                continue
             commands.append((w.id, [sys.executable, "-m", "relaylm.stage.server",
                                     "--config", self.config_path, "--worker", w.id],
                              gpu_env(w, os.environ)))
@@ -296,11 +315,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="override [recovery] strategy")
     parser.add_argument("--checkpoint-interval", type=int, default=None)
     parser.add_argument("--wal", default=None, help="coordinator write-ahead log path")
+    parser.add_argument("--local-only", action="store_true",
+                        help="start only the processes whose host is this machine")
     args = parser.parse_args(argv)
 
     cluster = Cluster(args.config, args.log_dir, args.microbatches, restart=args.restart,
                       strategy=args.strategy, checkpoint_interval=args.checkpoint_interval,
-                      wal=args.wal)
+                      wal=args.wal, only_hosts=local_names() if args.local_only else None)
     stop = False
 
     def request_stop(signum, frame):

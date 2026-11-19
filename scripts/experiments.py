@@ -19,6 +19,15 @@ E4  Does the pipeline scale? Micro-batches in flight, stage count, request rate;
 E5  What does the network cost? fp32 against fp16 activations (one node; see the plan's
     fallback without the two-node allocation): bytes per token, time per token, and the
     standby's checkpoint bandwidth.
+E5n The same across two nodes: one 2-stage pipeline with its second stage, or its
+    standby, on this node or on the other one, so only the network hop differs; plus
+    kill -9 trials with the replacement on the other node.
+E6  Does cost-model placement help on mixed GPUs? Four stages over two nodes with
+    different GPUs: equal split, spec-sheet split and the profiled cost-model split
+    (relaylm/placement.py). Slowest-stage time, throughput, token match rate.
+
+E5n and E6 run on two machines: this script on the head (coordinator, its stages) and
+`python -m relaylm.twonode agent` on the tail, meeting in --peer-dir (slurm/twonode.sh).
 """
 
 from __future__ import annotations
@@ -26,10 +35,12 @@ from __future__ import annotations
 import argparse
 import os
 import csv
+import json
 import random
 import signal
 import socket
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -45,8 +56,10 @@ from relaylm.client import stub_for  # noqa: E402
 from relaylm.correctness import compare, summarize as match_summary  # noqa: E402
 from relaylm.faults import FaultPlan  # noqa: E402
 from relaylm.gpu import device_tag_from_name, first_gpu_name  # noqa: E402
-from relaylm.launch import Cluster, standby_ready  # noqa: E402
+from relaylm import placement  # noqa: E402
+from relaylm.launch import Cluster, local_names, standby_ready  # noqa: E402
 from relaylm.model.spec import ModelSpec, resolve_model_dir  # noqa: E402
+from relaylm.twonode import Agent, Peer  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from phase1_gate import golden_path, load_golden  # noqa: E402
@@ -102,6 +115,10 @@ def derive(base: Path, name: str, stages: int | None = None, **sections) -> Path
             workers = [{**template, "id": f"stage{i}", "port": template["port"] + i, "gpu": i,
                         "layers": [cuts[i], cuts[i + 1]]} for i in range(stages)]
         data["workers"] = workers + standby
+    return write_config(data, name, sections)
+
+
+def write_config(data: dict, name: str, sections: dict) -> Path:
     for section, values in sections.items():
         if values is None:
             data.pop(section, None)
@@ -112,6 +129,18 @@ def derive(base: Path, name: str, stages: int | None = None, **sections) -> Path
     path.write_text(cfg.to_toml(data))
     cfg.load(path)      # validate
     return path
+
+
+def layout(base: Path, name: str, workers: list[tuple], **sections) -> Path:
+    """A copy of the base config with the coordinator on this machine and exactly these
+    workers: (id, role, host, gpu, layers or None), gpu counted on that host."""
+    data = tomllib.loads(base.read_text())
+    port = int(data["coordinator"]["port"])
+    data["coordinator"] = {**data["coordinator"], "host": HOST}
+    data["workers"] = [{"id": wid, "role": role, "host": host, "port": port + 1 + i, "gpu": gpu,
+                        **({"layers": list(layers)} if layers else {})}
+                       for i, (wid, role, host, gpu, layers) in enumerate(workers)]
+    return write_config(data, name, sections)
 
 
 class NotReady(SystemExit):
@@ -125,34 +154,65 @@ class Session:
 
     def __init__(self, config: Path, name: str, strategy: str | None = None,
                  interval: int | None = None, restart: bool = True,
-                 ready_timeout_s: float = 900):
+                 ready_timeout_s: float = 900, peer: Peer | None = None):
         self.name = name
         self.ready_timeout_s = ready_timeout_s
+        self.config_path = config
+        self.strategy, self.interval, self.restart = strategy, interval, restart
+        # With a peer, this machine starts only its own processes; the peer the rest.
+        self.peer = peer
         self.cluster = Cluster(config, log_dir=f"logs/experiments/{STAMP}/{name}", quiet=True,
                                restart=restart, strategy=strategy,
-                               checkpoint_interval=interval)
+                               checkpoint_interval=interval,
+                               only_hosts=local_names() if peer else None)
         self.dead: set[tuple[str, int]] = set()
 
     def __enter__(self) -> "Session":
         self.cluster.start()
+        if self.peer:
+            self.peer.start(self.config_path, self.cluster.log_dir / "tail", self.strategy,
+                            self.interval, self.restart, hosts=[self.peer.host])
         ready, crashed = self.cluster.wait_ready(self.ready_timeout_s)
         if not ready:
-            self.cluster.stop()
+            fenced = self.fenced()
+            self.stop()
             raise NotReady(f"{self.name}: not ready (crashed {crashed}); "
-                           f"see {self.cluster.log_dir}", self.fenced())
+                           f"see {self.cluster.log_dir}", fenced)
         self.stub = stub_for(self.cluster.address)
         self.config = self.cluster.config
         return self
 
     def __exit__(self, *exc) -> None:
+        self.stop()
+
+    def stop(self) -> None:
+        if self.peer:
+            try:
+                self.peer.stop()
+            except (OSError, EOFError, RuntimeError) as e:
+                print(f"{self.name}: stopping the tail failed: {e}", flush=True)
         self.cluster.stop()
+
+    def signal(self, name: str, sig: int) -> int:
+        """Signal a process of this cluster on whichever machine it runs."""
+        if name in self.cluster.procs:
+            return self.cluster.signal(name, sig)
+        if self.peer:
+            return self.peer.signal(name, sig)
+        raise KeyError(name)
 
     def status(self):
         return status_of(self.cluster)
 
     def fenced(self) -> list[str]:
         """Workers that exited because the coordinator declared them failed."""
-        return [n for n, code in self.cluster.restarts if code == cfg.EXIT_FENCED]
+        restarts = list(self.cluster.restarts)
+        if self.peer:
+            try:
+                restarts += [tuple(r) for r in self.peer.restarts()]
+            except (OSError, EOFError, RuntimeError):
+                pass
+        return [n for n, code in restarts if code == cfg.EXIT_FENCED]
 
     def settled(self) -> bool:
         s = self.status()
@@ -215,7 +275,7 @@ def kill_at(session: Session, victim: str, total_tokens: int):
             count[0] += 1
             if count[0] >= total_tokens and not fired:
                 fired.append(time.perf_counter())
-                session.cluster.signal(victim, signal.SIGKILL)
+                session.signal(victim, signal.SIGKILL)
 
     trigger.fired = fired
     return trigger
@@ -548,6 +608,44 @@ def e4(args) -> None:
 
 # ---------------------------------------------------------------------- E5
 
+def measure(s: Session, prompts: list[dict], golden: dict, max_new: int) -> dict:
+    """All prompts at once after a short warm-up: throughput, time per token, bytes
+    between stages and to the standby, per-stage compute time, match against golden."""
+    run_streams([Stream(s.stub, r, 8) for r in prompts[:4]])   # warm-up
+    before = s.worker_stats()
+    start = time.perf_counter()
+    streams = run_streams([Stream(s.stub, r, max_new) for r in prompts])
+    took = time.perf_counter() - start
+    after = s.worker_stats()
+
+    def delta(key, workers=None):
+        return sum(after[w].get(key, 0) - before.get(w, {}).get(key, 0)
+                   for w in after if workers is None or w in workers)
+
+    stages = [w.id for w in s.config.stages]
+    tokens = sum(len(st.tokens) for st in streams)
+    exact = sum(st.tokens == golden[st.row["id"]] for st in streams)
+    matched = sum(sum(a == b for a, b in zip(golden[st.row["id"]], st.tokens))
+                  for st in streams)
+    expected = sum(len(golden[st.row["id"]]) for st in streams)
+    per_token = [(st.result.latency_s - st.result.ttft_s) * 1000 / (len(st.tokens) - 1)
+                 for st in streams if st.result and len(st.tokens) > 1]
+    stage_ms = {}
+    for w in stages:
+        batches = delta("batches", [w])
+        stage_ms[w] = round(delta("compute_s", [w]) / batches * 1000, 3) if batches else 0.0
+    return {"requests": len(prompts), "tokens": tokens, "seconds": round(took, 3),
+            "throughput_tok_s": round(tokens / took, 2),
+            "ms_per_token": round(statistics.fmean(per_token), 2),
+            "activation_bytes": int(delta("bytes_sent", stages)),
+            "bytes_per_token": round(delta("bytes_sent", stages) / tokens, 1),
+            "checkpoint_bytes": int(delta("checkpoint_bytes", stages)),
+            "checkpoint_mb_s": round(delta("checkpoint_bytes", stages) / took / 2**20, 2),
+            "exact_requests": exact, "token_match_rate": round(matched / expected, 5),
+            "client_errors": sum(bool(st.error) for st in streams),
+            "stage_ms": stage_ms}
+
+
 def e5(args) -> None:
     out = Csv("e5", args.out)
     base = Path(args.config)
@@ -562,41 +660,226 @@ def e5(args) -> None:
                           recovery={"strategy": strategy, **({"checkpoint_interval": k}
                                                               if k else {})})
             with Session(conf, name, restart=False) as s:
-                run_streams([Stream(s.stub, r, 8) for r in prompts[:4]])   # warm-up
-                before = s.worker_stats()
-                start = time.perf_counter()
-                streams = run_streams([Stream(s.stub, r, max_new) for r in prompts])
-                took = time.perf_counter() - start
-                after = s.worker_stats()
+                m = measure(s, prompts, golden, max_new)
+            m.pop("stage_ms")
+            m.pop("client_errors")
+            out.add({"wire": wire, "strategy": strategy, "k": k or "", **m})
+            print(f"e5 {name}: {m['throughput_tok_s']} tok/s, "
+                  f"{m['bytes_per_token'] / 1024:.1f} KB/token between stages, checkpoints "
+                  f"{m['checkpoint_mb_s']} MB/s, {m['exact_requests']}/{len(prompts)} exact",
+                  flush=True)
 
-                def delta(key, workers=None):
-                    return sum(after[w].get(key, 0) - before.get(w, {}).get(key, 0)
-                               for w in after if workers is None or w in workers)
 
-                stages = [w.id for w in s.config.stages]
-                tokens = sum(len(st.tokens) for st in streams)
-                exact = sum(st.tokens == golden[st.row["id"]] for st in streams)
-                matched = sum(sum(a == b for a, b in zip(golden[st.row["id"]], st.tokens))
-                              for st in streams)
-                expected = sum(len(golden[st.row["id"]]) for st in streams)
-                per_token = [(st.result.latency_s - st.result.ttft_s) * 1000
-                             / (len(st.tokens) - 1) for st in streams
-                             if st.result and len(st.tokens) > 1]
-                out.add({"wire": wire, "strategy": strategy, "k": k or "",
-                         "requests": len(prompts), "tokens": tokens,
-                         "seconds": round(took, 3), "throughput_tok_s": round(tokens / took, 2),
-                         "ms_per_token": round(statistics.fmean(per_token), 2),
-                         "activation_bytes": int(delta("bytes_sent", stages)),
-                         "bytes_per_token": round(delta("bytes_sent", stages) / tokens, 1),
-                         "checkpoint_bytes": int(delta("checkpoint_bytes", stages)),
-                         "checkpoint_mb_s": round(delta("checkpoint_bytes", stages) / took
-                                                  / 2**20, 2),
-                         "exact_requests": exact,
-                         "token_match_rate": round(matched / expected, 5)})
-                print(f"e5 {name}: {tokens / took:.1f} tok/s, "
-                      f"{delta('bytes_sent', stages) / tokens / 1024:.1f} KB/token between "
-                      f"stages, checkpoints {delta('checkpoint_bytes', stages) / took / 2**20:.2f}"
-                      f" MB/s, {exact}/{len(streams)} exact", flush=True)
+# ---------------------------------------------------------------------- two machines
+
+def connect(args) -> Peer:
+    if not args.peer_dir:
+        raise SystemExit(f"{args.exp} needs a tail machine: --peer-dir (see slurm/twonode.sh)")
+    print(f"waiting for the tail agent in {args.peer_dir}", flush=True)
+    peer = Peer(args.peer_dir, wait_s=args.peer_wait_s)
+    if args.peer_host:          # testing on one machine: the "other" host is 127.0.0.2
+        peer.host = args.peer_host
+    elif peer.host in local_names():
+        raise SystemExit(f"the tail agent runs on this machine ({peer.host}); "
+                         "two-node experiments need two nodes")
+    print(f"tail {peer.host}: {', '.join(peer.gpus) or 'no GPUs'}", flush=True)
+    return peer
+
+
+def model_spec(base: Path) -> ModelSpec:
+    model = cfg.load(base).model
+    return ModelSpec.from_dir(resolve_model_dir(model.name, model.revision, weights=False))
+
+
+def netcheck(peer: Peer) -> dict:
+    """TCP round trip and bulk throughput to the other node, and the same on this node
+    (an agent in this process, reached through this machine's hostname)."""
+    here = Path(f"logs/experiments/{STAMP}/loopback")
+    agent = Agent(here)
+    threading.Thread(target=agent.serve, args=(60,), daemon=True).start()
+    local = Peer(here, wait_s=30)
+    try:
+        same = local.netcheck()
+    finally:
+        local.close()
+    other = peer.netcheck()
+    return {"same_" + k: v for k, v in same.items()} | {"other_" + k: v for k, v in other.items()}
+
+
+# ---------------------------------------------------------------------- E5n
+
+def e5n(args) -> None:
+    """Head: 3 GPUs, tail: 1 GPU (both RTX 2080 Ti). Every setup keeps stage0 on GPU 0
+    here and moves one process between this node and the other one."""
+    peer = connect(args)
+    try:
+        e5n_run(args, peer)
+    finally:
+        peer.close()
+
+
+def e5n_run(args, peer: Peer) -> None:
+    out, kills, nets = Csv("e5n", args.out), Csv("e5n_kill", args.out), Csv("e5n_net", args.out)
+    base = Path(args.config)
+    rows, golden, max_new = load_golden(golden_path(cfg.load(base), args.golden))
+    prompts = [rows[i % len(rows)] for i in range(args.requests)]
+    spec = model_spec(base)
+    half = spec.num_layers // 2
+    there = peer.host
+    places = {"same": (HOST, 1), "other": (there, 0)}
+
+    def stages(where):
+        host, gpu = places[where]
+        return [("stage0", "stage", HOST, 0, (0, half)), ("stage1", "stage", host, gpu,
+                                                         (half, spec.num_layers))]
+
+    def with_standby(where):
+        host, gpu = (HOST, 2) if where == "same" else (there, 0)
+        return stages("same") + [("standby", "standby", host, gpu, None)]
+
+    setups = []           # (name, moved, where, wire, strategy, k, workers)
+    for wire in ("float32", "float16"):
+        for where in ("same", "other"):
+            setups.append((f"A-{wire}-{where}", "stage1", where, wire, "A", None,
+                           stages(where)))
+    for k in args.intervals:
+        for where in ("same", "other"):
+            setups.append((f"C{k}-{where}", "standby", where, "float32", "C", k,
+                           with_standby(where)))
+
+    for rep in range(args.repeats):
+        net = netcheck(peer)
+        nets.add({"rep": rep, "peer": there, **net})
+        print(f"e5n net #{rep}: {net}", flush=True)
+        for name, moved, where, wire, strategy, k, workers in setups:
+            conf = layout(base, f"e5n-{name}", workers, model={"wire_dtype": wire},
+                          recovery={"strategy": strategy,
+                                    **({"checkpoint_interval": k} if k else {})})
+            with Session(conf, f"e5n-{name}-{rep}", restart=False, peer=peer) as s:
+                m = measure(s, prompts, golden, max_new)
+            stage_ms = m.pop("stage_ms")
+            out.add({"setup": name, "moved": moved, "where": where, "peer": there,
+                     "wire": wire, "strategy": strategy, "k": k or "", "rep": rep, **m,
+                     "stage0_ms": stage_ms.get("stage0", ""),
+                     "stage1_ms": stage_ms.get("stage1", "")})
+            print(f"e5n {name} #{rep}: {m['throughput_tok_s']} tok/s, {m['ms_per_token']} "
+                  f"ms/token, {m['bytes_per_token'] / 1024:.1f} KB/token, checkpoints "
+                  f"{m['checkpoint_mb_s']} MB/s, {m['exact_requests']}/{len(prompts)} exact",
+                  flush=True)
+
+    # kill -9 with the replacement on the other node: C promotes the standby there (its
+    # KV came over the network), A waits for the killed stage there to restart.
+    trials = [("C4-other", "stage1", "C", 4, with_standby("other")),
+              ("A-other", "stage1", "A", None, stages("other"))]
+    batch_rows = [rows[i % len(rows)] for i in range(args.kill_batch)]
+    for name, victim, strategy, k, workers in trials:
+        conf = layout(base, f"e5n-kill-{name}", workers,
+                      recovery={"strategy": strategy, **({"checkpoint_interval": k} if k else {})})
+        with Session(conf, f"e5n-kill-{name}", restart=True, peer=peer) as s:
+            for trial in range(args.trials):
+                s.settle()
+                s.doom(victim)
+                before = len(s.status().recoveries)
+                at = args.kill_batch * (8 + 4 * trial)
+                trigger = kill_at(s, victim, at)
+                streams = run_streams([Stream(s.stub, r, max_new, trigger) for r in batch_rows])
+                rec = s.recovery_after(before) if trigger.fired else None
+                if not trigger.fired:
+                    s.dead.discard((victim, incarnation(s.status(), victim)))
+                exp = [golden[r["id"]] for r in batch_rows]
+                got = [st.tokens for st in streams]
+                r = {"setup": name, "victim": victim,
+                     "victim_host": next(w[2] for w in workers if w[0] == victim),
+                     "strategy": strategy, "k": k or "", "trial": trial,
+                     "kill_after_tokens": at, "killed": bool(trigger.fired),
+                     "requests": len(batch_rows),
+                     "exact_requests": sum(e == g for e, g in zip(exp, got)),
+                     "client_errors": sum(bool(st.error) for st in streams),
+                     "client_max_gap_s": max(st.max_gap_s for st in streams),
+                     **recovery_cols(rec)}
+                kills.add(r)
+                print(f"e5n kill {name} #{trial}: {victim} after {at} tokens: "
+                      f"{r['exact_requests']}/{len(batch_rows)} exact, stall "
+                      f"{r['client_max_gap_s']}s, replaced {r['replaced']}", flush=True)
+
+
+# ---------------------------------------------------------------------- E6
+
+def e6(args) -> None:
+    """Head and tail: 2 GPUs each, of different types. Four stages: two here, two there."""
+    peer = connect(args)
+    try:
+        e6_run(args, peer)
+    finally:
+        peer.close()
+
+
+def e6_run(args, peer: Peer) -> None:
+    import math
+
+    out = Csv("e6", args.out)
+    base = Path(args.config)
+    rows, golden, max_new = load_golden(golden_path(cfg.load(base), args.golden))
+    prompts = [rows[i % len(rows)] for i in range(args.requests)]
+    n = model_spec(base).num_layers
+    tail_gpus = peer.gpus or ["cpu", "cpu"]
+    gpus = [(HOST, 0, GPU), (HOST, 1, GPU), (peer.host, 0, tail_gpus[0]),
+            (peer.host, 1, tail_gpus[-1])]
+    stages = len(gpus)
+
+    # Profile both machines with micro-batches shaped like this workload.
+    batch = math.ceil(len(prompts) / stages)
+    prompt = round(statistics.fmean(len(r["prompt_token_ids"]) for r in prompts))
+    shape = ["--batch", str(batch), "--prompt", str(prompt),
+             "--context", str(prompt + max_new // 2)]
+    pdir = Path(args.out) / "e6"
+    pdir.mkdir(parents=True, exist_ok=True)
+    head_out = pdir / f"profile_{HOST}_{STAMP}.json"
+    run = subprocess.run([sys.executable, str(Path(__file__).with_name("profile_layers.py")),
+                          "--config", str(base), "--out", str(head_out), *shape],
+                         capture_output=True, text=True)
+    if run.returncode != 0:
+        raise SystemExit(f"profiling here failed:\n{run.stderr[-3000:]}")
+    profiles = {HOST: json.loads(head_out.read_text()),
+                peer.host: peer.profile(pdir / f"profile_{peer.host}_{STAMP}.json", shape)}
+    for host, prof in profiles.items():
+        print(f"e6 profile {host} ({prof['gpu']}): decode {prof['decode']}, "
+              f"prefill {prof['prefill']}", flush=True)
+
+    # Each group prefills once and then decodes up to max_new - 1 steps.
+    costs = [placement.StageCost.from_profile(profiles[h], decode_weight=max_new - 1,
+                                              prefill_weight=1) for h, _, _ in gpus]
+    splits = {"equal": placement.equal_split(n, stages)}
+    try:
+        splits["spec"] = placement.spec_split([g for _, _, g in gpus], n)
+    except KeyError as e:
+        print(f"e6: no spec-sheet split ({e})", flush=True)
+    splits["profiled"] = placement.best_split(costs, n)
+    for name, cuts in splits.items():
+        pred = placement.predict(costs, cuts)
+        print(f"e6 split {name}: {cuts}, predicted ms {[round(t, 2) for t in pred]}",
+              flush=True)
+
+    for rep in range(args.repeats):
+        for name, cuts in splits.items():
+            workers = [(f"stage{i}", "stage", host, gpu, (cuts[i], cuts[i + 1]))
+                       for i, (host, gpu, _) in enumerate(gpus)]
+            conf = layout(base, f"e6-{name}", workers, recovery={"strategy": "A"})
+            with Session(conf, f"e6-{name}-{rep}", restart=False, peer=peer) as s:
+                m = measure(s, prompts, golden, max_new)
+            stage_ms = m.pop("stage_ms")
+            pred = placement.predict(costs, cuts)
+            measured = [stage_ms.get(f"stage{i}", 0.0) for i in range(stages)]
+            out.add({"split": name, "cuts": " ".join(map(str, cuts)), "rep": rep,
+                     "gpus": " | ".join(f"{h}:{g}" for h, _, g in gpus), **m,
+                     "slowest_stage_ms": max(measured),
+                     "slowest_predicted_ms": round(max(pred), 3),
+                     **{f"stage{i}_ms": measured[i] for i in range(stages)},
+                     **{f"stage{i}_predicted_ms": round(pred[i], 3) for i in range(stages)}})
+            print(f"e6 {name} {cuts} #{rep}: {m['throughput_tok_s']} tok/s, stage ms "
+                  f"{measured} (predicted {[round(t, 1) for t in pred]}), "
+                  f"{m['exact_requests']}/{len(prompts)} exact, match "
+                  f"{m['token_match_rate']}", flush=True)
 
 
 # ---------------------------------------------------------------------- main
@@ -611,7 +894,7 @@ def floats(text: str) -> list[float]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("exp", choices=["e1", "e2", "e3", "e4", "e5"])
+    parser.add_argument("exp", choices=["e1", "e2", "e3", "e4", "e5", "e5n", "e6"])
     parser.add_argument("--config", default="configs/qwen1.5b.toml")
     parser.add_argument("--golden", default=None)
     parser.add_argument("--out", default="results/experiments")
@@ -647,20 +930,30 @@ def main() -> int:
     parser.add_argument("--rates", type=floats, default=[0.5, 1, 2, 4, 8])
     parser.add_argument("--open-loop", default="3stage-mb3,1stage-mb1,3stage-static",
                         type=lambda t: [x for x in t.split(",") if x])
-    # E5
+    # E5, E5n
     parser.add_argument("--intervals", type=ints, default=[1, 4, 16])
+    parser.add_argument("--kill-batch", type=int, default=8,
+                        help="E5n: requests in flight during the kill trials")
+    # Two machines (E5n, E6)
+    parser.add_argument("--peer-dir", default=None,
+                        help="directory where the tail agent announces itself")
+    parser.add_argument("--peer-wait-s", type=float, default=1800)
+    parser.add_argument("--peer-host", default=None,
+                        help="use this name for the tail's host (tests on one machine)")
     args = parser.parse_args()
 
     if args.exp == "e4" and args.requests == 4:
         args.requests = 48
-    if args.exp == "e5" and args.requests == 4:
+    if args.exp in ("e5", "e5n") and args.requests == 4:
         args.requests = 32
+    if args.exp == "e6" and args.requests == 4:
+        args.requests = 48
     if args.exp == "e3" and args.max_new == 128:
         args.max_new = 64
     if args.exp == "e4" and args.max_new == 128:
         args.max_new = 64
     print(f"{args.exp} on {HOST} ({GPU}), config {args.config}, run {STAMP}", flush=True)
-    {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5": e5}[args.exp](args)
+    {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5": e5, "e5n": e5n, "e6": e6}[args.exp](args)
     return 0
 
 
