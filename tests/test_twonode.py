@@ -72,6 +72,17 @@ def test_a_connection_without_the_key_is_refused_and_the_agent_keeps_waiting(tmp
     assert result["code"] == 0
 
 
+def test_a_second_agent_in_the_same_directory_is_the_one_reached(tmp_path):
+    for _ in range(2):          # the first agent's announcement must not outlive it
+        agent, thread, result = start_agent(tmp_path)
+        peer = twonode.Peer(tmp_path, wait_s=10)
+        assert peer.call("ping")["ok"]
+        peer.close()
+        thread.join(timeout=10)
+        assert result["code"] == 0
+        assert not (tmp_path / twonode.TAIL_FILE).exists()
+
+
 @pytest.mark.integration
 def test_one_cluster_across_two_launchers(tmp_path, tiny_ckpt):
     data = config_dict(tiny_ckpt, heartbeat=0.1, lease=1.0, margin=0.3,

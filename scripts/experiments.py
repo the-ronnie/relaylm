@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import os
 import csv
+import itertools
 import json
 import random
 import signal
@@ -691,10 +692,13 @@ def model_spec(base: Path) -> ModelSpec:
     return ModelSpec.from_dir(resolve_model_dir(model.name, model.revision, weights=False))
 
 
+NETCHECKS = itertools.count()
+
+
 def netcheck(peer: Peer) -> dict:
     """TCP round trip and bulk throughput to the other node, and the same on this node
     (an agent in this process, reached through this machine's hostname)."""
-    here = Path(f"logs/experiments/{STAMP}/loopback")
+    here = Path(f"logs/experiments/{STAMP}/loopback-{next(NETCHECKS)}")   # fresh each time
     agent = Agent(here)
     threading.Thread(target=agent.serve, args=(60,), daemon=True).start()
     local = Peer(here, wait_s=30)
@@ -748,9 +752,12 @@ def e5n_run(args, peer: Peer) -> None:
                            with_standby(where)))
 
     for rep in range(args.repeats):
-        net = netcheck(peer)
-        nets.add({"rep": rep, "peer": there, **net})
-        print(f"e5n net #{rep}: {net}", flush=True)
+        try:            # a measurement of its own: never let it stop the runs
+            net = netcheck(peer)
+            nets.add({"rep": rep, "peer": there, **net})
+            print(f"e5n net #{rep}: {net}", flush=True)
+        except (OSError, EOFError, TimeoutError, RuntimeError) as e:
+            print(f"e5n net #{rep}: failed ({type(e).__name__}: {e})", flush=True)
         for name, moved, where, wire, strategy, k, workers in setups:
             conf = layout(base, f"e5n-{name}", workers, model={"wire_dtype": wire},
                           recovery={"strategy": strategy,
@@ -767,17 +774,22 @@ def e5n_run(args, peer: Peer) -> None:
                   f"{m['checkpoint_mb_s']} MB/s, {m['exact_requests']}/{len(prompts)} exact",
                   flush=True)
 
-    # kill -9 with the replacement on the other node: C promotes the standby there (its
-    # KV came over the network), A waits for the killed stage there to restart.
-    trials = [("C4-other", "stage1", "C", 4, with_standby("other")),
-              ("A-other", "stage1", "A", None, stages("other"))]
+    # kill -9 of whichever worker serves the last stage, with the replacement on the other
+    # node. C: the standby there is promoted (its KV came over the network) and the
+    # restarted victim becomes the next standby, so the next kill goes back the other
+    # way. A: the stage on the other node is killed, and the coordinator notices through
+    # its lease over the network and waits for it to restart there.
+    trials = [("C4-other", "C", 4, with_standby("other")),
+              ("A-other", "A", None, stages("other"))]
     batch_rows = [rows[i % len(rows)] for i in range(args.kill_batch)]
-    for name, victim, strategy, k, workers in trials:
+    for name, strategy, k, workers in trials:
         conf = layout(base, f"e5n-kill-{name}", workers,
                       recovery={"strategy": strategy, **({"checkpoint_interval": k} if k else {})})
+        hosts = {w[0]: w[2] for w in workers}
         with Session(conf, f"e5n-kill-{name}", restart=True, peer=peer) as s:
             for trial in range(args.trials):
                 s.settle()
+                victim = list(s.status().pipeline)[-1]
                 s.doom(victim)
                 before = len(s.status().recoveries)
                 at = args.kill_batch * (8 + 4 * trial)
@@ -788,8 +800,7 @@ def e5n_run(args, peer: Peer) -> None:
                     s.dead.discard((victim, incarnation(s.status(), victim)))
                 exp = [golden[r["id"]] for r in batch_rows]
                 got = [st.tokens for st in streams]
-                r = {"setup": name, "victim": victim,
-                     "victim_host": next(w[2] for w in workers if w[0] == victim),
+                r = {"setup": name, "victim": victim, "victim_host": hosts[victim],
                      "strategy": strategy, "k": k or "", "trial": trial,
                      "kill_after_tokens": at, "killed": bool(trigger.fired),
                      "requests": len(batch_rows),

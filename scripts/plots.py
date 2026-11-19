@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import statistics
 import sys
 from collections import defaultdict
@@ -429,6 +430,162 @@ def e5(rows, out) -> str:
         "bytes/token between stages", "checkpoint KB/token", "exact"], body)
 
 
+# ---------------------------------------------------------------------- E5n
+
+SAME_COLOR, OTHER_COLOR = "#8a8984", SERIES[0]     # grey baseline, one accent
+
+
+def e5n(rows, kills, nets, out) -> str:
+    if not rows:
+        return ""
+    groups = []                  # (label, same rows, other rows)
+    for wire, label in (("float32", "A, fp32"), ("float16", "A, fp16")):
+        pick = [r for r in rows if r["strategy"] == "A" and r["wire"] == wire]
+        groups.append((label, [r for r in pick if r["where"] == "same"],
+                       [r for r in pick if r["where"] == "other"]))
+    for k in sorted({int(r["k"]) for r in rows if r["strategy"] == "C"}):
+        pick = [r for r in rows if r["strategy"] == "C" and int(r["k"]) == k]
+        groups.append((f"C, k={k}", [r for r in pick if r["where"] == "same"],
+                       [r for r in pick if r["where"] == "other"]))
+    tput = lambda rs: med(num(r["throughput_tok_s"]) for r in rs)  # noqa: E731
+
+    fig, ax = plt.subplots(figsize=(8.5, 3.6))
+    xs = range(len(groups))
+    w = 0.36
+    same = ax.bar([x - w / 2 for x in xs], [tput(g[1]) for g in groups], w * 0.95,
+                  color=SAME_COLOR, label="moved process on the same node")
+    other = ax.bar([x + w / 2 for x in xs], [tput(g[2]) for g in groups], w * 0.95,
+                   color=OTHER_COLOR, label="on the other node")
+    bar_labels(ax, same, "{:.0f}")
+    for b, g in zip(other, groups):
+        a, o = tput(g[1]), tput(g[2])
+        if a and o:
+            ax.annotate(f"{o:.0f} ({(o / a - 1) * 100:+.0f}%)",
+                        (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 3),
+                        textcoords="offset points", ha="center", va="bottom", fontsize=8,
+                        color=INK_2)
+    ax.set_xticks(list(xs), [g[0] for g in groups])
+    ax.set_ylabel("tokens/s (32 requests)")
+    ax.set_title("Moving stage 1 (A) or the standby (C) to another node "
+                 "(median of runs)", loc="left")
+    ax.grid(axis="x", visible=False)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2)
+    ax.set_ylim(0, max(tput(g[1]) or 0 for g in groups) * 1.22)
+    save(fig, out, "e5n_two_nodes")
+
+    body = []
+    for label, s_rows, o_rows in groups:
+        for where, rs in (("same node", s_rows), ("other node", o_rows)):
+            if not rs:
+                continue
+            body.append([label, where, len(rs), tput(rs),
+                         med(num(r["ms_per_token"]) for r in rs),
+                         med(num(r["stage1_ms"]) for r in rs),
+                         med(num(r["bytes_per_token"]) / 1024 for r in rs),
+                         med(num(r["checkpoint_bytes"]) / num(r["tokens"]) / 1024 for r in rs),
+                         f"{sum(int(r['exact_requests']) for r in rs)}/"
+                         f"{sum(int(r['requests']) for r in rs)}"])
+    text = table("E5n: two nodes, one process moved (medians over runs)", [
+        "setup", "moved process", "runs", "tok/s", "ms/token", "stage1 ms/batch",
+        "KB/token between stages", "checkpoint KB/token", "exact"], body)
+    if nets:
+        keys = ["rtt_ms_p50", "rtt_ms_p99", "throughput_mb_s"]
+        text += table("E5n: TCP between processes (median of checks)",
+                      ["path", "round trip p50 ms", "round trip p99 ms", "MB/s"],
+                      [[f"{where} node", *[med(num(r[f"{where}_{k}"]) for r in nets)
+                                           for k in keys]] for where in ("same", "other")])
+    if kills:
+        body = []
+        for setup in dict.fromkeys(r["setup"] for r in kills):
+            rs = [r for r in kills if r["setup"] == setup and r["killed"] == "True"]
+            if not rs:
+                continue
+            gaps = [num(r["client_max_gap_s"]) for r in rs]
+            body.append([setup, rs[0]["victim"], rs[0]["victim_host"], len(rs),
+                         f"{sum(int(r['exact_requests']) for r in rs)}/"
+                         f"{sum(int(r['requests']) for r in rs)}",
+                         med(gaps), max(gaps), med(num(r["detect_s"]) for r in rs),
+                         med(num(r["replayed_tokens"]) for r in rs),
+                         rs[0]["replaced"] or f"{rs[0]['victim']} restarted"])
+        text += table("E5n: kill -9 with the replacement on the other node", [
+            "setup", "victim", "victim's node", "trials", "exact", "stall p50 s",
+            "stall max s", "detect s", "tokens replayed", "replaced by"], body)
+    return text
+
+
+# ---------------------------------------------------------------------- E6
+
+SPLIT_COLOR = {"equal": "#8a8984", "spec": "#c9c8c4", "profiled": SERIES[0]}
+SPLIT_NAME = {"equal": "equal split", "spec": "spec-sheet split",
+              "profiled": "cost-model split"}
+
+
+def e6(rows, profiles, out) -> str:
+    if not rows:
+        return ""
+    splits = [s for s in ("equal", "spec", "profiled") if any(r["split"] == s for r in rows)]
+    by = {s: [r for r in rows if r["split"] == s] for s in splits}
+    stages = sorted({k[:-3] for k in rows[0] if k.startswith("stage") and k.endswith("_ms")
+                     and "predicted" not in k})
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), gridspec_kw={"width_ratios": [1, 1.6]})
+    tput = [med(num(r["throughput_tok_s"]) for r in by[s]) for s in splits]
+    bars = axes[0].bar(range(len(splits)), tput, 0.55, color=[SPLIT_COLOR[s] for s in splits])
+    bar_labels(axes[0], bars, "{:.0f}")
+    axes[0].set_xticks(range(len(splits)), [SPLIT_NAME[s].replace(" split", "")
+                                            for s in splits])
+    axes[0].set_ylabel("tokens/s (48 requests)")
+    axes[0].set_title("Throughput", loc="left")
+    axes[0].grid(axis="x", visible=False)
+    axes[0].set_ylim(0, max(tput) * 1.18)
+
+    w = 0.8 / len(splits)
+    for i, s in enumerate(splits):
+        meas = [med(num(r[f"{st}_ms"]) for r in by[s]) for st in stages]
+        pred = [med(num(r[f"{st}_predicted_ms"]) for r in by[s]) for st in stages]
+        xs = [j + (i - (len(splits) - 1) / 2) * w for j in range(len(stages))]
+        axes[1].bar(xs, meas, w * 0.92, color=SPLIT_COLOR[s], label=SPLIT_NAME[s])
+        axes[1].scatter(xs, pred, marker="_", s=180, color=INK, linewidths=1.6, zorder=3,
+                        label="predicted" if i == 0 else None)
+    cuts = by[splits[0]][0]["gpus"].split(" | ")
+    axes[1].set_xticks(range(len(stages)),
+                       [f"{st}\n{g.split(':', 1)[1].replace('NVIDIA GeForce ', '')}"
+                        for st, g in zip(stages, cuts)])
+    axes[1].set_ylabel("ms per micro-batch")
+    axes[1].set_title("Time per micro-batch by stage (bar: measured, line: model)",
+                      loc="left")
+    axes[1].grid(axis="x", visible=False)
+    axes[1].legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=4)
+    save(fig, out, "e6_placement")
+
+    base = med(num(r["throughput_tok_s"]) for r in by.get("equal", []))
+    body = []
+    for s in splits:
+        rs = by[s]
+        cut = [int(c) for c in rs[0]["cuts"].split()]
+        t = med(num(r["throughput_tok_s"]) for r in rs)
+        body.append([SPLIT_NAME[s], " / ".join(str(b - a) for a, b in zip(cut, cut[1:])),
+                     len(rs), t, f"{(t / base - 1) * 100:+.1f}%" if base else "",
+                     med(num(r["slowest_stage_ms"]) for r in rs),
+                     med(num(r["slowest_predicted_ms"]) for r in rs),
+                     f"{sum(int(r['exact_requests']) for r in rs)}/"
+                     f"{sum(int(r['requests']) for r in rs)}",
+                     med(num(r["token_match_rate"]) for r in rs)])
+    text = table("E6: placement on mixed GPUs (medians over runs)", [
+        "split", "layers per stage", "runs", "tok/s", "vs equal", "slowest stage ms",
+        "slowest predicted ms", "exact", "token match rate"], body)
+    if profiles:
+        prow = []
+        for p in profiles:
+            d, pf = p["decode"], p["prefill"]
+            prow.append([p["host"], p["gpu"].replace("NVIDIA GeForce ", ""), p["batch"],
+                         d["fixed_ms"], d["per_layer_ms"], d["first_extra_ms"],
+                         d["last_extra_ms"], pf["per_layer_ms"]])
+        text += table("E6: stage-time profile per node (ms per micro-batch)", [
+            "node", "GPU", "requests per micro-batch", "decode fixed", "decode per layer",
+            "embedding", "norm + output head", "prefill per layer"], prow)
+    return text
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--results", default="results/experiments")
@@ -442,6 +599,10 @@ def main() -> int:
         text = fn(read(results, name), out)
         if text:
             parts.append(text)
+    parts.append(e5n(read(results, "e5n"), read(results, "e5n_kill"),
+                     read(results, "e5n_net"), out))
+    profiles = [json.loads(p.read_text()) for p in sorted((results / "e6").glob("profile_*.json"))]
+    parts.append(e6(read(results, "e6"), profiles, out))
     (out / "summary.md").write_text("\n".join(parts))
     print(f"wrote {out / 'summary.md'}")
     return 0

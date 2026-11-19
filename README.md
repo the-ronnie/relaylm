@@ -107,6 +107,8 @@ sbatch --constraint=2080ti slurm/phase1_gate.sbatch    # Phase 1 gate on one 4-G
 sbatch --constraint=2080ti slurm/phase2_gate.sbatch    # Phase 2 gate (add --seed N to vary faults)
 sbatch --constraint=2080ti slurm/phase3_gate.sbatch    # Phase 3 gate on Qwen2.5-1.5B
 sbatch --constraint=2080ti slurm/experiment.sbatch e1  # one experiment (e1 to e5) per job
+slurm/twonode.sh e5n --trials 3                        # E5n over two nodes (two jobs, RTX 2080 Ti)
+slurm/twonode.sh e6                                    # E6: GTX 1080 Ti node + RTX 2080 Ti node
 sbatch --constraint=2080ti slurm/demo.sbatch           # the demo, output in the job log
 python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080-ti}.jsonl
 ```
@@ -124,7 +126,9 @@ python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080
 | `relaylm/stage/` | Stage and standby workers; `runtime.py` is a stage's data path, `checkpoints.py` the KV checkpoint stores (RAM and disk) |
 | `relaylm/proxy.py` | Delay/drop proxy for lost-message experiments |
 | `relaylm/client.py`, `relaylm/bench.py` | Streaming client and load generator |
-| `relaylm/launch.py` | Start every process from one config (`Cluster` class), optional restart supervisor |
+| `relaylm/launch.py` | Start every process from one config (`Cluster` class), optional restart supervisor; `--local-only` starts just this machine's share |
+| `relaylm/twonode.py` | One cluster over two machines: the tail agent and the head's handle on it |
+| `relaylm/placement.py`, `scripts/profile_layers.py` | E6: per-node stage-time profile and the cost-model layer split |
 | `relaylm/faults.py` | kill -9 and SIGSTOP/SIGCONT, seeded fault plans |
 | `scripts/phase1_gate.py` … `scripts/phase3_gate.py` | Phase gates |
 | `relaylm/reference.py`, `scripts/make_golden.py` | Single-process reference and golden outputs |

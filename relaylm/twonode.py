@@ -134,6 +134,7 @@ class Agent:
                 if time.monotonic() > deadline:
                     print("head never connected", flush=True)
                     listener.close()
+                    self._withdraw(port)
                     return 1
             except (AuthenticationError, EOFError, ConnectionError) as e:
                 print(f"refused a connection: {type(e).__name__}", flush=True)
@@ -160,6 +161,17 @@ class Agent:
         finally:
             self.stop()
             listener.close()
+            self._withdraw(port)
+
+    def _withdraw(self, port: int) -> None:
+        """Remove our announcement, so a later head can't dial a port that is gone (only
+        if it is still ours: another agent may have taken the directory since)."""
+        path = self.dir / TAIL_FILE
+        try:
+            if json.loads(path.read_text()).get("port") == port:
+                path.unlink()
+        except (OSError, ValueError):
+            pass
 
 
 # ---------------------------------------------------------------------- head side
