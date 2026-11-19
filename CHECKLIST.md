@@ -102,8 +102,8 @@ Two-node runs (Nov 19) and what they found:
 
 ## Open questions
 
-- [ ] Confirm the hard submission date (plan assumes Nov 29)
-- [ ] Confirm whether any Project 38 code exists
+- [x] Confirm the hard submission date (plan assumes Nov 29) — Dec 1; every phase was done by Nov 19
+- [x] Confirm whether any Project 38 code exists — none; everything was written for this project
 - [x] Book two-node allocation for Nov 22–26 — not needed: two jobs within the per-user limits gave two nodes (Nov 19)
 - [x] Decide standby GPU type and node — same node and GPU type as the stages (fourth GPU of the node), so a promotion changes neither speed nor rounding
 - [x] Decide behaviour after the standby is promoted (fall back to A, or new standby) — new standby: the next live worker that serves nothing (the crashed stage, restarted by the launcher) is armed with a reconfiguration that keeps all KV; until then the next failure falls back to A, and with no spare at all the coordinator waits
