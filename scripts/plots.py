@@ -544,16 +544,30 @@ def e6(rows, profiles, calibrations, out) -> str:
 
 
 def e6_run(rows, out, name, title, profiles, calibration) -> str:
-    splits = [s for s in ("equal", "spec", "profiled", "calibrated")
-              if any(r["split"] == s for r in rows)]
-    by = {s: [r for r in rows if r["split"] == s] for s in splits}
+    # Splits with the same layers are one placement (on identical GPUs the spec-sheet
+    # split is the equal split): file them under the first name.
+    order = ("equal", "spec", "profiled", "calibrated")
+    first = {}
+    for s in order:
+        for r in rows:
+            if r["split"] == s:
+                first.setdefault(r["cuts"], s)
+    splits = [s for s in order if s in first.values()]
+    by = {s: [r for r in rows if first[r["cuts"]] == s] for s in splits}
     stages = sorted({k[:-3] for k in rows[0] if re.fullmatch(r"stage\d+_ms", k)})
     # The line is the model the best split came from: calibrated when the run has it.
     model = "calibrated" if rows[0].get("stage0_calibrated_ms") else "predicted"
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), gridspec_kw={"width_ratios": [1, 1.6]})
     tput = [med(num(r["throughput_tok_s"]) for r in by[s]) for s in splits]
     bars = axes[0].bar(range(len(splits)), tput, 0.55, color=[SPLIT_COLOR[s] for s in splits])
-    bar_labels(axes[0], bars, "{:.0f}")
+    for b, t in zip(bars, tput):         # the median inside the bar, clear of the run dots
+        axes[0].annotate(f"median {t:.0f}", (b.get_x() + b.get_width() / 2, t / 2),
+                         ha="center", va="center", fontsize=8, color=INK)
+    for i, s in enumerate(splits):       # every run, so the spread shows beside the median
+        runs = [num(r["throughput_tok_s"]) for r in by[s]]
+        axes[0].scatter([i] * len(runs), runs, s=14, color=INK, zorder=3,
+                        label="one run" if i == 0 else None)
+    axes[0].legend(loc="lower right", fontsize=8)
     axes[0].set_xticks(range(len(splits)), [SPLIT_NAME[s].replace(" split", "")
                                             for s in splits])
     axes[0].set_ylabel("tokens/s (48 requests)")
