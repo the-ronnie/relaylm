@@ -92,6 +92,7 @@ Two-node runs (Nov 19) and what they found:
 - The dry run of the cross-node kill trials (tiny model, two launchers on one machine) killed stage1 by name; after the first promotion stage1 is the idle standby, so the second "kill" stalled nothing. Trials now kill whichever worker serves the last stage, so the replacement alternates between the nodes.
 - On a CPU-only machine each stage splits the cores among the stages on its own host; a stage placed on another host (127.0.0.2 in the dry run) counts itself alone, and two stages oversubscribed the cores 25×. GPU stages use one thread, so the Ada runs are unaffected; dry runs set `RELAYLM_TORCH_THREADS`.
 - E6: a one-off profile on a shared node can be wrong; calibrating it on a live run of the equal split before choosing a split was added after the first run.
+- Review after the runs: a session whose tail failed to start left the head's coordinator and stages running (`__exit__` does not run when `__enter__` raises), holding their ports for the next session. It never happened in a run; fixed in 64a1f96 with a test.
 
 ## Phase 5: report and demo (Nov 27–29)
 
