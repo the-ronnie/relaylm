@@ -23,8 +23,9 @@ E5n The same across two nodes: one 2-stage pipeline with its second stage, or it
     standby, on this node or on the other one, so only the network hop differs; plus
     kill -9 trials with the replacement on the other node.
 E6  Does cost-model placement help on mixed GPUs? Four stages over two nodes with
-    different GPUs: equal split, spec-sheet split and the profiled cost-model split
-    (relaylm/placement.py). Slowest-stage time, throughput, token match rate.
+    different GPUs: equal split, spec-sheet split, the profiled cost-model split, and the
+    same model calibrated on one run of the equal split (relaylm/placement.py).
+    Slowest-stage time, throughput, token match rate.
 
 E5n and E6 run on two machines: this script on the head (coordinator, its stages) and
 `python -m relaylm.twonode agent` on the tail, meeting in --peer-dir (slurm/twonode.sh).
@@ -866,31 +867,62 @@ def e6_run(args, peer: Peer) -> None:
     except KeyError as e:
         print(f"e6: no spec-sheet split ({e})", flush=True)
     splits["profiled"] = placement.best_split(costs, n)
-    for name, cuts in splits.items():
+    for name, cuts in list(splits.items()):
+        same = next((m for m, c in splits.items() if c == cuts and m != name), None)
+        if same and list(splits).index(same) < list(splits).index(name):
+            print(f"e6 split {name}: {cuts}, same as {same}; not run again", flush=True)
+            del splits[name]
+            continue
         pred = placement.predict(costs, cuts)
         print(f"e6 split {name}: {cuts}, predicted ms {[round(t, 2) for t in pred]}",
               flush=True)
 
-    for rep in range(args.repeats):
-        for name, cuts in splits.items():
-            workers = [(f"stage{i}", "stage", host, gpu, (cuts[i], cuts[i + 1]))
-                       for i, (host, gpu, _) in enumerate(gpus)]
-            conf = layout(base, f"e6-{name}", workers, recovery={"strategy": "A"})
-            with Session(conf, f"e6-{name}-{rep}", restart=False, peer=peer) as s:
-                m = measure(s, prompts, golden, max_new)
-            stage_ms = m.pop("stage_ms")
-            pred = placement.predict(costs, cuts)
-            measured = [stage_ms.get(f"stage{i}", 0.0) for i in range(stages)]
+    hosts = [h for h, _, _ in gpus]
+    calibrated: list | None = None
+
+    def run(name: str, cuts: list[int], rep) -> list[float]:
+        workers = [(f"stage{i}", "stage", host, gpu, (cuts[i], cuts[i + 1]))
+                   for i, (host, gpu, _) in enumerate(gpus)]
+        conf = layout(base, f"e6-{name}", workers, recovery={"strategy": "A"})
+        with Session(conf, f"e6-{name}-{rep}", restart=False, peer=peer) as s:
+            m = measure(s, prompts, golden, max_new)
+        stage_ms = m.pop("stage_ms")
+        measured = [stage_ms.get(f"stage{i}", 0.0) for i in range(stages)]
+        pred = placement.predict(costs, cuts)
+        cal = placement.predict(calibrated, cuts) if calibrated else [None] * stages
+        if rep != "calibration":
             out.add({"split": name, "cuts": " ".join(map(str, cuts)), "rep": rep,
                      "gpus": " | ".join(f"{h}:{g}" for h, _, g in gpus), **m,
                      "slowest_stage_ms": max(measured),
                      "slowest_predicted_ms": round(max(pred), 3),
+                     "slowest_calibrated_ms": round(max(cal), 3),
                      **{f"stage{i}_ms": measured[i] for i in range(stages)},
-                     **{f"stage{i}_predicted_ms": round(pred[i], 3) for i in range(stages)}})
-            print(f"e6 {name} {cuts} #{rep}: {m['throughput_tok_s']} tok/s, stage ms "
-                  f"{measured} (predicted {[round(t, 1) for t in pred]}), "
-                  f"{m['exact_requests']}/{len(prompts)} exact, match "
-                  f"{m['token_match_rate']}", flush=True)
+                     **{f"stage{i}_predicted_ms": round(pred[i], 3) for i in range(stages)},
+                     **{f"stage{i}_calibrated_ms": round(cal[i], 3) for i in range(stages)}})
+        print(f"e6 {name} {cuts} #{rep}: {m['throughput_tok_s']} tok/s, stage ms "
+              f"{measured} (profile {[round(t, 1) for t in pred]}), "
+              f"{m['exact_requests']}/{len(prompts)} exact, match "
+              f"{m['token_match_rate']}", flush=True)
+        return measured
+
+    # Calibrate on the running pipeline: one run of the equal split, then each machine's
+    # profile is rescaled by its measured/predicted ratio (relaylm/placement.calibrate).
+    measured = run("equal", splits["equal"], "calibration")
+    calibrated, factors = placement.calibrate(costs, hosts, splits["equal"], measured)
+    cuts = placement.best_split(calibrated, n)
+    same = next((m for m, c in splits.items() if c == cuts), None)
+    print(f"e6 calibration: measured/profile per machine {factors}; calibrated split "
+          f"{cuts}" + (f" (same as {same})" if same else ""), flush=True)
+    (pdir / f"calibration_{STAMP}.json").write_text(json.dumps({
+        "run": STAMP, "factors": factors, "equal_measured_ms": measured,
+        "equal_predicted_ms": placement.predict(costs, splits["equal"]),
+        "calibrated_split": cuts, "same_as": same}, indent=1) + "\n")
+    if not same:
+        splits["calibrated"] = cuts
+
+    for rep in range(args.repeats):
+        for name, cuts in splits.items():
+            run(name, cuts, rep)
 
 
 # ---------------------------------------------------------------------- main

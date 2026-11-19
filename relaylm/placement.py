@@ -11,6 +11,11 @@ pipeline runs one micro-batch group per stage, so it moves as fast as its slowes
 the cost-model split is the contiguous split that minimises the slowest stage's
 predicted time (exhaustive search: 4 stages over 28 layers is 2,925 splits).
 
+A profile is taken once, on a node other jobs share, so it can misjudge that node's speed
+under the pipeline's real load. Calibration keeps each profile's shape and rescales it by
+the ratio of measured to predicted stage time in one run of the equal split
+(calibrate()); the calibrated split is then chosen the same way.
+
 Two baselines: the equal split (layers / stages, what configs/qwen1.5b.toml does), and
 a spec-sheet split, layers in proportion to each GPU's memory bandwidth (decode reads
 every weight once per step, so on paper it is bandwidth-bound).
@@ -48,6 +53,11 @@ class StageCost:
 
         return cls(mix("fixed_ms"), mix("per_layer_ms"), mix("first_extra_ms"),
                    mix("last_extra_ms"))
+
+    def scaled(self, factor: float) -> "StageCost":
+        """The same shape on a machine `factor` times as slow (calibration)."""
+        return StageCost(self.fixed_ms * factor, self.per_layer_ms * factor,
+                         self.first_extra_ms * factor, self.last_extra_ms * factor)
 
     def stage_ms(self, start: int, end: int, num_layers: int) -> float:
         t = self.fixed_ms + self.per_layer_ms * (end - start)
@@ -117,3 +127,21 @@ def best_split(costs: list[StageCost], num_layers: int) -> list[int]:
     candidates = ([0, *inner, num_layers]
                   for inner in combinations(range(1, num_layers), stages - 1))
     return list(min(candidates, key=key))
+
+
+def calibrate(costs: list[StageCost], hosts: list[str], cuts: list[int],
+              measured_ms: list[float]) -> tuple[list[StageCost], dict[str, float]]:
+    """Rescale each machine's cost by the median measured/predicted ratio of its stages
+    in a run with these cuts. Returns the new costs and the factor per machine."""
+    predicted = predict(costs, cuts)
+    factors = {}
+    for host in dict.fromkeys(hosts):
+        ratios = sorted(m / p for m, p, h in zip(measured_ms, predicted, hosts)
+                        if h == host and p > 0 and m > 0)
+        if ratios:
+            mid = len(ratios) // 2
+            factors[host] = (ratios[mid] if len(ratios) % 2
+                             else (ratios[mid - 1] + ratios[mid]) / 2)
+        else:
+            factors[host] = 1.0
+    return [c.scaled(factors[h]) for c, h in zip(costs, hosts)], factors

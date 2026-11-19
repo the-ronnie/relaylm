@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import statistics
 import sys
 from collections import defaultdict
@@ -501,32 +502,54 @@ def e5n(rows, kills, nets, out) -> str:
             if not rs:
                 continue
             gaps = [num(r["client_max_gap_s"]) for r in rs]
-            body.append([setup, rs[0]["victim"], rs[0]["victim_host"], len(rs),
+            victims = ", ".join(dict.fromkeys(f"{r['victim']} on {r['victim_host']}" for r in rs))
+            body.append([setup, victims, len(rs),
                          f"{sum(int(r['exact_requests']) for r in rs)}/"
                          f"{sum(int(r['requests']) for r in rs)}",
                          med(gaps), max(gaps), med(num(r["detect_s"]) for r in rs),
                          med(num(r["replayed_tokens"]) for r in rs),
-                         rs[0]["replaced"] or f"{rs[0]['victim']} restarted"])
+                         ", ".join(dict.fromkeys(r["replaced"] or f"{r['victim']} restarted"
+                                                 for r in rs))])
         text += table("E5n: kill -9 with the replacement on the other node", [
-            "setup", "victim", "victim's node", "trials", "exact", "stall p50 s",
+            "setup", "victims", "trials", "exact", "stall p50 s",
             "stall max s", "detect s", "tokens replayed", "replaced by"], body)
     return text
 
 
 # ---------------------------------------------------------------------- E6
 
-SPLIT_COLOR = {"equal": "#8a8984", "spec": "#c9c8c4", "profiled": SERIES[0]}
+SPLIT_COLOR = {"equal": "#8a8984", "spec": "#c9c8c4", "profiled": "#86b6ef",
+               "calibrated": SERIES[0]}
 SPLIT_NAME = {"equal": "equal split", "spec": "spec-sheet split",
-              "profiled": "cost-model split"}
+              "profiled": "profiled split", "calibrated": "calibrated split"}
 
 
-def e6(rows, profiles, out) -> str:
+def e6(rows, profiles, calibrations, out) -> str:
+    """One figure and table per run (pair of nodes); the profiles of each run's nodes."""
     if not rows:
         return ""
-    splits = [s for s in ("equal", "spec", "profiled") if any(r["split"] == s for r in rows)]
+    text = ""
+    for run in dict.fromkeys(r["run"] for r in rows):
+        rs = [r for r in rows if r["run"] == run]
+        gpus = [g.split(":", 1)[1].replace("NVIDIA GeForce ", "") for g in rs[0]["gpus"].split(" | ")]
+        nodes = [g.split(":", 1)[0] for g in rs[0]["gpus"].split(" | ")]
+        mixed = len(set(gpus)) > 1
+        label = "mixed GPUs" if mixed else "same GPUs"
+        where = ", ".join(f"{n} ({g})" for n, g in dict.fromkeys(zip(nodes, gpus)))
+        text += e6_run(rs, out, f"e6_placement_{'mixed' if mixed else 'same'}",
+                       f"E6, {label}: {where}",
+                       [p for p in profiles if p.get("run") == run],
+                       next((c for c in calibrations if c.get("run") == run), None))
+    return text
+
+
+def e6_run(rows, out, name, title, profiles, calibration) -> str:
+    splits = [s for s in ("equal", "spec", "profiled", "calibrated")
+              if any(r["split"] == s for r in rows)]
     by = {s: [r for r in rows if r["split"] == s] for s in splits}
-    stages = sorted({k[:-3] for k in rows[0] if k.startswith("stage") and k.endswith("_ms")
-                     and "predicted" not in k})
+    stages = sorted({k[:-3] for k in rows[0] if re.fullmatch(r"stage\d+_ms", k)})
+    # The line is the model the best split came from: calibrated when the run has it.
+    model = "calibrated" if rows[0].get("stage0_calibrated_ms") else "predicted"
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), gridspec_kw={"width_ratios": [1, 1.6]})
     tput = [med(num(r["throughput_tok_s"]) for r in by[s]) for s in splits]
     bars = axes[0].bar(range(len(splits)), tput, 0.55, color=[SPLIT_COLOR[s] for s in splits])
@@ -541,21 +564,22 @@ def e6(rows, profiles, out) -> str:
     w = 0.8 / len(splits)
     for i, s in enumerate(splits):
         meas = [med(num(r[f"{st}_ms"]) for r in by[s]) for st in stages]
-        pred = [med(num(r[f"{st}_predicted_ms"]) for r in by[s]) for st in stages]
+        pred = [med(num(r[f"{st}_{model}_ms"]) for r in by[s]) for st in stages]
         xs = [j + (i - (len(splits) - 1) / 2) * w for j in range(len(stages))]
         axes[1].bar(xs, meas, w * 0.92, color=SPLIT_COLOR[s], label=SPLIT_NAME[s])
         axes[1].scatter(xs, pred, marker="_", s=180, color=INK, linewidths=1.6, zorder=3,
-                        label="predicted" if i == 0 else None)
-    cuts = by[splits[0]][0]["gpus"].split(" | ")
+                        label=("calibrated model" if model == "calibrated" else "profile")
+                        if i == 0 else None)
+    placed = rows[0]["gpus"].split(" | ")
     axes[1].set_xticks(range(len(stages)),
-                       [f"{st}\n{g.split(':', 1)[1].replace('NVIDIA GeForce ', '')}"
-                        for st, g in zip(stages, cuts)])
+                       [f"{st}\n{g.split(':', 1)[0]}" for st, g in zip(stages, placed)])
     axes[1].set_ylabel("ms per micro-batch")
     axes[1].set_title("Time per micro-batch by stage (bar: measured, line: model)",
                       loc="left")
     axes[1].grid(axis="x", visible=False)
-    axes[1].legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=4)
-    save(fig, out, "e6_placement")
+    axes[1].legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=5)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=11, fontweight="bold")
+    save(fig, out, name)
 
     base = med(num(r["throughput_tok_s"]) for r in by.get("equal", []))
     body = []
@@ -567,22 +591,26 @@ def e6(rows, profiles, out) -> str:
                      len(rs), t, f"{(t / base - 1) * 100:+.1f}%" if base else "",
                      med(num(r["slowest_stage_ms"]) for r in rs),
                      med(num(r["slowest_predicted_ms"]) for r in rs),
+                     med(num(r.get("slowest_calibrated_ms")) for r in rs),
                      f"{sum(int(r['exact_requests']) for r in rs)}/"
                      f"{sum(int(r['requests']) for r in rs)}",
                      med(num(r["token_match_rate"]) for r in rs)])
-    text = table("E6: placement on mixed GPUs (medians over runs)", [
+    text = table(f"{title} (medians over runs)", [
         "split", "layers per stage", "runs", "tok/s", "vs equal", "slowest stage ms",
-        "slowest predicted ms", "exact", "token match rate"], body)
+        "slowest by profile ms", "slowest by calibrated model ms", "exact",
+        "token match rate"], body)
     if profiles:
         prow = []
+        factors = (calibration or {}).get("factors", {})
         for p in profiles:
             d, pf = p["decode"], p["prefill"]
             prow.append([p["host"], p["gpu"].replace("NVIDIA GeForce ", ""), p["batch"],
                          d["fixed_ms"], d["per_layer_ms"], d["first_extra_ms"],
-                         d["last_extra_ms"], pf["per_layer_ms"]])
-        text += table("E6: stage-time profile per node (ms per micro-batch)", [
+                         d["last_extra_ms"], pf["per_layer_ms"], factors.get(p["host"])])
+        text += table(f"{title}: stage-time profile per node (ms per micro-batch)", [
             "node", "GPU", "requests per micro-batch", "decode fixed", "decode per layer",
-            "embedding", "norm + output head", "prefill per layer"], prow)
+            "embedding", "norm + output head", "prefill per layer",
+            "measured / profile"], prow)
     return text
 
 
@@ -601,8 +629,14 @@ def main() -> int:
             parts.append(text)
     parts.append(e5n(read(results, "e5n"), read(results, "e5n_kill"),
                      read(results, "e5n_net"), out))
-    profiles = [json.loads(p.read_text()) for p in sorted((results / "e6").glob("profile_*.json"))]
-    parts.append(e6(read(results, "e6"), profiles, out))
+    profiles = []
+    for path in sorted((results / "e6").glob("profile_*.json")):
+        # profile_<host>_<run stamp>.json: the stamp ties it to that run's CSV rows
+        profiles.append({**json.loads(path.read_text()),
+                         "run": "_".join(path.stem.split("_")[-1:])})
+    calibrations = [json.loads(p.read_text())
+                    for p in sorted((results / "e6").glob("calibration_*.json"))]
+    parts.append(e6(read(results, "e6"), profiles, calibrations, out))
     (out / "summary.md").write_text("\n".join(parts))
     print(f"wrote {out / 'summary.md'}")
     return 0

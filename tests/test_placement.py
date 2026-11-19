@@ -72,3 +72,17 @@ def test_proportional_split_gives_every_stage_a_layer():
     cuts = pl.proportional_split([100.0, 1.0, 1.0], 6)
     assert [b - a for a, b in pl.ranges(cuts)] == [4, 1, 1]
     assert cuts[-1] == 6
+
+
+def test_calibration_rescales_each_machine_by_its_measured_ratio():
+    costs = [pl.StageCost(1.0, 1.0)] * 4
+    hosts = ["a", "a", "b", "b"]
+    cuts = pl.equal_split(28, 4)
+    predicted = pl.predict(costs, cuts)                    # 8 ms each
+    measured = [8.0, 8.0, 12.0, 12.0]                      # machine b is 1.5x slower
+    calibrated, factors = pl.calibrate(costs, hosts, cuts, measured)
+    assert factors == {"a": pytest.approx(1.0), "b": pytest.approx(1.5)}
+    assert pl.predict(calibrated, cuts) == pytest.approx(measured)
+    better = pl.best_split(calibrated, 28)
+    assert better[2] > 14                                  # the slow machine gets fewer layers
+    assert max(pl.predict(calibrated, better)) < max(predicted) * 1.5
