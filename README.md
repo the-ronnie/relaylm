@@ -2,7 +2,7 @@
 
 A fault-tolerant pipeline-parallel LLM inference service. Distributed Systems major project, Project 55 (Team 60): Rohan Agarwal, Aman Uniyal.
 
-RelayLM splits one decoder-only model across 3–4 GPU workers and keeps serving when a stage crashes, a stage pauses and later resumes, or the coordinator restarts. Output stays exactly-once and in order, and matches single-process greedy decoding.
+RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or two, and keeps serving when a stage crashes, a stage pauses and later resumes, or the coordinator restarts. Output stays exactly-once and in order, and matches single-process greedy decoding.
 
 ## Docs
 
@@ -13,12 +13,12 @@ RelayLM splits one decoder-only model across 3–4 GPU workers and keeps serving
 
 ## Status
 
-- Phase 0 (setup): done Nov 7, except booking the two-node allocation.
+- Phase 0 (setup): done Nov 7. Two-node runs need no booking: they run as two jobs (Nov 19).
 - Phase 1 (pipeline baseline): done Nov 7. Our own Qwen2 layer loop split across 3 stage processes over gRPC, continuous batching over several micro-batches in flight, streaming client.
 - Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase2/`).
 - Phase 3 (recovery strategies and durability): strategies B and C, write-ahead log with coordinator restart and stream resume, delay/drop proxy with micro-batch retries, Qwen2.5-1.5B. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase3/`).
-- Phase 4 (experiments): E1–E5 done Nov 8 on RTX 2080 Ti, every response exact under every fault (`results/experiments/`, figures and tables in `results/plots/`). E6 dropped: it needs a two-node allocation.
-- Phase 5 (report and demo): done Nov 8. Demo verified on Ada (`slurm/demo.sbatch`); report linked above. Placement on mixed GPU types (tier 3) was not built: it needed the two-node allocation.
+- Phase 4 (experiments): E1–E5 done Nov 8 on RTX 2080 Ti, every response exact under every fault (`results/experiments/`, figures and tables in `results/plots/`). E5n (network cost and failover across two nodes) and E6 (placement on mixed GPUs) done Nov 19 as two-job runs: the network cost nothing measurable, and no layer split beat the run-to-run spread, since stages are CPU-bound.
+- Phase 5 (report and demo): done Nov 8, updated Nov 19 with E5n and E6. Demo verified on Ada (`slurm/demo.sbatch`); report linked above.
 
 ## How recovery works
 

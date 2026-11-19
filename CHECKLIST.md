@@ -8,7 +8,7 @@ Tick items as you finish them (`- [x]`). The reasoning behind each item is in [d
 - [x] Conda env on Ada with PyTorch 2.4.1 + CUDA 11.8; confirm it runs on both 1080 Ti and 2080 Ti with deterministic mode and `CUBLAS_WORKSPACE_CONFIG=:4096:8` — env check passed on gnode017 (1080 Ti) and gnode056 (2080 Ti), reports in `results/env/`
 - [x] Single-process reference with HF Transformers; save golden outputs for 20 fixed prompts — `golden/Qwen--Qwen2.5-0.5B/`, identical on both GPU types (20/20 prompts)
 - [x] Repo layout, pytest, one-command local launcher, SLURM script for one 4-GPU node
-- [ ] Request the two-node allocation for Nov 22–26
+- [x] Two nodes without the booked allocation — Ada allows one node per job but four GPUs per user, so a two-node run is two jobs that meet through home: `slurm/twonode.sh` submits the tail (an agent, `relaylm/twonode.py`) and then the head on another node (Nov 19)
 
 **Gate: passed Nov 7.** Golden outputs saved; coordinator, 3 stages and standby exchange heartbeats locally and on Ada (gnode058, 4× RTX 2080 Ti).
 
@@ -72,9 +72,10 @@ Findings:
 - [x] E2 checkpoint crossover (context 256–4,096, interval k) — 135 trials, all 540 responses same as without failure; recovery after detection: A grows with tokens to replay (2–13 s), B flat at its restart (4–5 s, beats A after ~50 tokens with 256-token prompts, from the start with longer ones), C 0.14 s (k=1), 0.6 s (k=4), 1.7 s (k=16); steady cost: k=1 costs 12–14%, and C at 4096-token prompts 25–33% (prompt KV over gRPC); B's disk writes no visible cost
 - [x] E3 fencing (pause below/above lease, delay/drop) — no wrong, repeated or out-of-order token anywhere; pauses under 2.5 s cost their length, longer ones are cut off at 3.0–3.5 s; up to 10% of pipeline messages dropped, 20/20 exact every time; 70% of heartbeats lost: 45 false failures, 3 of 4 requests failed explicitly after 10 recoveries
 - [x] E4 throughput and latency vs single process, static batching, one-at-a-time — 3 stages with 4 micro-batches 116 tok/s vs 51 on one GPU (2.3×), static batching 91, one at a time 8; first token under 0.33 s at up to 8 req/s with continuous batching, 2.2–6.3 s with static
-- [x] E5 network cost (fp32 vs fp16; one node only, no two-node allocation) — 16 KB/token between stages in fp32, 8.1 in fp16 (still 96/96 exact); C's checkpoints 62–75 KB/token, 4.6× the activations; throughput differences within ±5% run-to-run spread
-- [ ] E6 cost-model placement vs equal split (tier 3 only) — dropped: needs the two-node allocation (mixed GPU types), which Ada's one-node-per-job QoS rules out without a special booking
-- [x] Scripts write CSV; plots generated from CSV only — `scripts/experiments.py` (e1–e5) writes `results/experiments/<exp>/*.csv`, `scripts/plots.py` makes the figures and `summary.md` from them (`results/plots/`)
+- [x] E5 network cost (fp32 vs fp16) — one node: 16 KB/token between stages in fp32, 8.1 in fp16 (still 96/96 exact); C's checkpoints 62–75 KB/token, 4.6× the activations; throughput differences within ±5% run-to-run spread
+- [x] E5n network cost across two nodes (Nov 19, gnode088 + gnode059, RTX 2080 Ti, two jobs) — the same 2-stage pipeline with stage 1 or the standby on this node or the other: moving the standby (5–6 MB/s of checkpoints over the network) changed throughput by +1%, moving stage 1 cost 9.5%, all from that node running the stage 15% slower (156 vs 136 ms per micro-batch; round trip 0.20 ms vs 0.15 ms within a node, link ~100 MB/s); kill -9 with the replacement on the other node: C 24/24 exact, stall 3.3 s median; A 24/24 exact, stall 9.8 s (lease, 5 s restart, replay)
+- [x] E6 cost-model placement vs equal split (tier 3) — Nov 19, four stages on two nodes: gnode047 + gnode088 (both RTX 2080 Ti, as it turned out) and gnode017 (GTX 1080 Ti) + gnode088 (RTX 2080 Ti). Equal, spec-sheet (by memory bandwidth), profiled (per-node stage-time profile, `scripts/profile_layers.py` + `relaylm/placement.py`) and calibrated (the profile rescaled by one live run of the equal split) splits. Every output exact on mixed GPUs (432/432; 864/864 on both pairs). No split beat the run-to-run spread (132–152 tokens/s): stages are CPU-bound, so the 1080 Ti node ran a layer as fast as a 2080 Ti node (8.2 vs 8.1 ms), and node load moved stage times by 10–25% between runs. The standalone profile overrated gnode088's stage time by ~30% (twice); the profiled split was 4% slower on the first pair; calibrated, the model kept the equal split
+- [x] Scripts write CSV; plots generated from CSV only — `scripts/experiments.py` (e1–e6, e5n) writes `results/experiments/<exp>/*.csv`, `scripts/plots.py` makes the figures and `summary.md` from them (`results/plots/`)
 
 First runs (Nov 8, RTX 2080 Ti) and what they found, all fixed in 35920b2:
 - gRPC's default 4 MB receive limit. A micro-batch of 1024-token prompts is 25 MB of activations (E2), and a stage's merged KV checkpoints for 32 requests also passed 4 MB (E1 and E5, strategy C). The receiver refused them with RESOURCE_EXHAUSTED; the stage retried, the coordinator's step timeout recovered the pipeline every 30 s, and each request gave up after ten recoveries. Outputs never went wrong, and C fell back to older checkpoints, but E1's C rows at batch 32 replayed 300–600 tokens instead of a few per request. Every server and channel now has no size limit, and checkpoint calls carry at most 32 MB.
@@ -83,6 +84,14 @@ First runs (Nov 8, RTX 2080 Ti) and what they found, all fixed in 35920b2:
 - Re-run: E1 strategy C, E2, E3 lost heartbeats, E5. E1 A and B, E3 pauses and delay/drop, and E4 were unaffected (no message over 4 MB, no standby) and stand.
 - Reviewing the re-runs: recovery records merged a later lease expiry into a recovery that a refused send had already started, reporting 2.5 s of detection for a failure noticed at once (fixed in e4e587a; analyses use the stall minus wait, reconfigure and replay). E2 fired its kill only when the first request reached the step, so in every 4096-token cell the kill at step 112 never happened (that request ended first), and the victim stayed marked dead, which would have stalled the next trial. E2 had one trial per cell, too few for a steady-state overhead of a few percent: re-run with `--reps` for three trials per cell.
 - E5 had one run per configuration; two more runs made the medians (throughput spread between runs was up to 17 tokens/s).
+
+Two-node runs (Nov 19) and what they found:
+- Ada handed out two faulty idle nodes: gnode069 killed the head job at launch (signal 53), and gnode066 had a GPU nvidia-smi could not read and stalled on the model download. Both job scripts now stop at once on a GPU error, and `slurm/twonode.sh` takes `HEAD_OPTS`/`TAIL_OPTS` to pick nodes that already cache the model.
+- Not every untagged node holds GTX 1080 Ti GPUs: gnode047 has RTX 2080 Ti. The first E6 run therefore compares placement on equal GPUs over unequal nodes; the mixed-GPU run used gnode017, a 1080 Ti node checked in Phase 0.
+- E5n's second round stopped: its same-node network check read the first round's announcement file and dialled a closed port. Agents now withdraw their announcement when they exit, and each check uses its own directory. All three rounds were rerun on one pair of nodes.
+- The dry run of the cross-node kill trials (tiny model, two launchers on one machine) killed stage1 by name; after the first promotion stage1 is the idle standby, so the second "kill" stalled nothing. Trials now kill whichever worker serves the last stage, so the replacement alternates between the nodes.
+- On a CPU-only machine each stage splits the cores among the stages on its own host; a stage placed on another host (127.0.0.2 in the dry run) counts itself alone, and two stages oversubscribed the cores 25×. GPU stages use one thread, so the Ada runs are unaffected; dry runs set `RELAYLM_TORCH_THREADS`.
+- E6: a one-off profile on a shared node can be wrong; calibrating it on a live run of the equal split before choosing a split was added after the first run.
 
 ## Phase 5: report and demo (Nov 27–29)
 
@@ -94,6 +103,6 @@ First runs (Nov 8, RTX 2080 Ti) and what they found, all fixed in 35920b2:
 
 - [ ] Confirm the hard submission date (plan assumes Nov 29)
 - [ ] Confirm whether any Project 38 code exists
-- [ ] Book two-node allocation for Nov 22–26
+- [x] Book two-node allocation for Nov 22–26 — not needed: two jobs within the per-user limits gave two nodes (Nov 19)
 - [x] Decide standby GPU type and node — same node and GPU type as the stages (fourth GPU of the node), so a promotion changes neither speed nor rounding
 - [x] Decide behaviour after the standby is promoted (fall back to A, or new standby) — new standby: the next live worker that serves nothing (the crashed stage, restarted by the launcher) is armed with a reconfiguration that keeps all KV; until then the next failure falls back to A, and with no spare at all the coordinator waits
