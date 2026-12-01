@@ -82,3 +82,27 @@ def test_abandon_drops_unwritten_records(tmp_path):
     w.abandon()
     w.append({"t": "submit", "id": "late", "prompt": [1], "max_new": 1})
     assert "late" not in wal.load(path).requests
+
+
+def test_write_failure_is_reported_and_nothing_becomes_durable(tmp_path):
+    failed, durable = threading.Event(), threading.Event()
+    log = wal.WriteAheadLog(tmp_path / "w.log", on_failure=lambda e: failed.set())
+
+    class FullDisk:
+        def write(self, data):
+            raise OSError(28, "No space left on device")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    real, log._file = log._file, FullDisk()
+    try:
+        log.append({"t": "toks", "items": [["a", 1, 5]]}, durable.set)
+        assert failed.wait(2), "the failure was not reported"
+        assert isinstance(log.failed, OSError) and not durable.is_set()
+    finally:
+        log.close()
+        real.close()

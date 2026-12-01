@@ -61,6 +61,10 @@ class Membership:
         now = self._clock()
         with self._lock:
             m = self._members.get(worker_id)
+            if m is not None and incarnation < m.incarnation:
+                # An older process of this worker (incarnations are start times): a
+                # delayed heartbeat from a zombie must not replace the newer member.
+                return HeartbeatOutcome.REJECTED
             if m is None or m.incarnation != incarnation:
                 outcome = HeartbeatOutcome.JOINED if m is None else HeartbeatOutcome.RESTARTED
                 m = Member(worker_id, role, address, gpu_name, incarnation,

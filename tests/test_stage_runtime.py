@@ -270,3 +270,51 @@ def test_checkpoints_go_to_the_standby_in_bounded_calls(make_runtime, loader, mo
     rt._send_checkpoints(None, pieces)
     assert calls == [["r0", "r1"]]
     assert {r: rt._resend.get(r) for r in ("long", "r2", "r3")} == {"long": 0, "r2": 0, "r3": 0}
+
+
+def test_failed_forward_rolls_every_layer_back(make_runtime, loader):
+    """A pass that fails after some layers appended KV must leave every layer at the
+    batch's start, so the resend computes the same thing instead of seeing duplicate keys."""
+    model = loader(0, 2)
+    fill(model, "a")                                       # 5 positions in both layers
+    rt = make_runtime(model)
+    assert rt.reconfigure(reconf(1, keep={"a": 5})).accepted
+    append, calls = model.cache.append, []
+
+    def fail_on_second_layer(rid, layer, k, v):
+        calls.append(layer)
+        if layer == 1 and calls.count(1) == 1:
+            raise RuntimeError("CUDA out of memory (simulated)")
+        return append(rid, layer, k, v)
+
+    model.cache.append = fail_on_second_layer
+    batch = pb.ForwardBatch(epoch=1, batch_id=7, slots=[pb.RequestSlot(
+        request_id="a", step=3, num_tokens=1, kv_length=5)],
+        token_ids=tensor_codec.encode(torch.tensor([9])))
+    rt._work.put(("forward", batch))
+    assert wait_until(lambda: rt.stats["errors"] == 1)
+    assert model.cache._seqs["a"].lengths == [5, 5]        # layer 0's append undone
+    rt._work.put(("forward", batch))                       # the resend
+    assert wait_until(lambda: rt.stats["batches"] == 1)
+    assert model.cache._seqs["a"].lengths == [6, 6]
+
+
+def test_compute_thread_survives_a_failing_reconfigure(make_runtime, loader, monkeypatch):
+    rt = make_runtime(loader(0, 2))
+    apply = rt._apply
+    failures = iter([True])
+    monkeypatch.setattr(rt, "_apply", lambda req: (_ for _ in ()).throw(RuntimeError("boom"))
+                        if next(failures, False) else apply(req))
+    ack = rt.reconfigure(reconf(1))
+    assert not ack.accepted and "reconfigure failed" in ack.reason
+    assert rt.reconfigure(reconf(2)).accepted and rt.epoch == 2   # the thread is alive
+
+
+def test_reconfigure_gives_up_when_the_compute_thread_is_stuck(make_runtime, loader,
+                                                                monkeypatch):
+    rt = make_runtime(loader(0, 2))
+    rt.reconfigure_timeout_s = 0.2
+    apply = rt._apply
+    monkeypatch.setattr(rt, "_apply", lambda req: (time.sleep(0.6), apply(req))[1])
+    ack = rt.reconfigure(reconf(1))
+    assert not ack.accepted and "timed out" in ack.reason

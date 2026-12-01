@@ -76,3 +76,13 @@ def test_failure_is_per_worker():
     clock.t += 1.0
     assert [x.worker_id for x in m.check_leases()] == ["stage0"]
     assert state(m, "stage1") is WorkerState.ALIVE
+
+
+def test_late_heartbeat_of_an_older_incarnation_is_refused():
+    # A zombie's delayed heartbeat must not displace the restarted (newer) process.
+    clock = FakeClock()
+    m = Membership(lease_s=2.0, safety_margin_s=0.5, clock=clock)
+    beat(m, incarnation=7)
+    assert beat(m, incarnation=8) is HeartbeatOutcome.RESTARTED
+    assert beat(m, incarnation=7) is HeartbeatOutcome.REJECTED
+    assert beat(m, incarnation=8) is HeartbeatOutcome.RENEWED

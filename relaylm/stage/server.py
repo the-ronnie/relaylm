@@ -187,7 +187,8 @@ class Worker:
             gpu_name = pick_device()[1]
         self.runtime = StageRuntime(worker_id, model, loader, disk=disk, pin_memory=pin,
                                     wire_dtype=config.model.wire_dtype, preload=preload,
-                                    full=full)
+                                    full=full,
+                                    reconfigure_timeout_s=config.timing.reconfigure_timeout_s)
 
         self._port = self.spec.port if port is None else port
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=16),

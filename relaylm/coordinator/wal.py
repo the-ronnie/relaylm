@@ -124,8 +124,13 @@ def load(path: str | Path) -> LogState:
 class WriteAheadLog:
     """Appends records from any thread; one writer thread does the writes and fsyncs."""
 
-    def __init__(self, path: str | Path, fsync: bool = True):
+    def __init__(self, path: str | Path, fsync: bool = True,
+                 on_failure: Callable[[BaseException], None] | None = None):
         self.path = Path(path)
+        # Called once, on the writer thread, if a write or fsync fails. The writer then
+        # stops: nothing after the failure becomes durable, so nothing becomes visible.
+        self.on_failure = on_failure
+        self.failed: BaseException | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fsync = fsync
         self._file = open(self.path, "ab")
@@ -178,12 +183,20 @@ class WriteAheadLog:
             if self._abandoned:
                 return
             data = b"".join(line for line, _ in batch)
-            self._file.write(data)
-            self._file.flush()
-            if self.fsync:
-                start = time.perf_counter()
-                os.fsync(self._file.fileno())
-                self.stats["fsync_s"] += time.perf_counter() - start
+            try:
+                self._file.write(data)
+                self._file.flush()
+                if self.fsync:
+                    start = time.perf_counter()
+                    os.fsync(self._file.fileno())
+                    self.stats["fsync_s"] += time.perf_counter() - start
+            except Exception as e:
+                self.failed = e
+                log.critical("write-ahead log %s: write failed, %d records not durable: %s",
+                             self.path, len(batch), e)
+                if self.on_failure is not None:
+                    self.on_failure(e)
+                return
             self.stats["records"] += len(batch)
             self.stats["writes"] += 1
             self.stats["bytes"] += len(data)

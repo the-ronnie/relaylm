@@ -35,8 +35,10 @@ class KVCache:
         return len(self._seqs)
 
     def length(self, request_id: str) -> int:
+        """Positions every layer holds. Layers only differ after a forward pass failed
+        partway, which the stage rolls back; the shortest is what all of them can use."""
         seq = self._seqs.get(request_id)
-        return seq.lengths[-1] if seq else 0
+        return min(seq.lengths) if seq else 0
 
     def start(self, request_id: str) -> None:
         """Begin (or restart) a request with an empty cache."""

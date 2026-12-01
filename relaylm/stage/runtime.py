@@ -39,6 +39,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Callable
 
@@ -94,8 +95,11 @@ class StageRuntime:
     def __init__(self, worker_id: str, model: StageModel | None, loader: Loader | None = None,
                  disk: DiskStore | None = None, pin_memory: bool = False,
                  wire_dtype: str = "float32",
-                 preload: Callable[[], Loader] | None = None, full: bool = False):
+                 preload: Callable[[], Loader] | None = None, full: bool = False,
+                 reconfigure_timeout_s: float = 120.0):
         self.worker_id = worker_id
+        # How long a Reconfigure call waits for the compute thread to apply it.
+        self.reconfigure_timeout_s = reconfigure_timeout_s
         # preload() loads every layer and returns a loader that builds a stage from them;
         # full = that has happened (the configured standby does it at startup).
         self._preload = preload
@@ -191,7 +195,12 @@ class StageRuntime:
                 return self._ack(False, f"stale epoch {req.epoch}")
             self._announced = req.epoch
             self._work.put(("reconfigure", (req, done)))
-        return done.result()
+        try:
+            return done.result(timeout=self.reconfigure_timeout_s)
+        except FutureTimeout:
+            log.error("epoch %d: compute thread did not apply the reconfiguration within "
+                      "%.0fs", req.epoch, self.reconfigure_timeout_s)
+            return self._ack(False, "reconfigure timed out on this worker")
 
     def forward(self, batch: pb.ForwardBatch) -> pb.Ack:
         self.running.wait()
@@ -368,53 +377,73 @@ class StageRuntime:
     # -------------------------------------------------------------- threads
 
     def _compute_loop(self) -> None:
+        # One failed item must not end the thread: a dead compute thread keeps
+        # heartbeating, so the coordinator would only notice through step timeouts.
         while True:
             kind, item = self._work.get()
             self.running.wait()
             if kind == "stop":
                 return
-            if kind == "reconfigure":
-                req, done = item
-                done.set_result(self._apply(req))
-                continue
-            if kind == "preload":
-                self._load_everything()
-                continue
-            if kind == "release":
-                for rid in item:
-                    self._sent.pop(rid, None)
-                    self._resend.pop(rid, None)
-                if self._plan.local:
-                    self._ckpt_q.put(("drop", item))
-                if self.model is not None:
-                    self.model.release(item)
-                continue
-            if self.model is None:
-                continue
-            route = self._route
-            if route is None or item.epoch != route.epoch or item.epoch < self._announced:
-                self.stats["stale_dropped"] += 1
-                continue  # reconfigured while queued
-            slots = [Slot(s.request_id, s.step, s.num_tokens, s.kv_length) for s in item.slots]
-            if not self._prepare_repeat(item.batch_id, slots):
-                continue
-            start = time.perf_counter()
             try:
-                if route.is_first:
-                    out = self.model.forward(slots, token_ids=tensor_codec.decode_torch(item.token_ids))
-                else:
-                    out = self.model.forward(slots, hidden=tensor_codec.decode_torch(item.hidden))
-            except Exception:
+                self._compute_item(kind, item)
+            except Exception as e:
                 self.stats["errors"] += 1
-                log.exception("batch %d failed", item.batch_id)
-                continue
-            if STAGE_DELAY_S:
-                time.sleep(STAGE_DELAY_S)
-            self.stats["batches"] += 1
-            self.stats["tokens"] += sum(s.num_tokens for s in slots)
-            self.stats["compute_s"] += time.perf_counter() - start
-            self._out.put((route, item, out))
-            self._checkpoint(slots)
+                log.exception("compute thread: %s failed", kind)
+                if kind == "reconfigure" and not item[1].done():
+                    item[1].set_result(self._ack(False, f"reconfigure failed: {e}"))
+
+    def _compute_item(self, kind: str, item) -> None:
+        if kind == "reconfigure":
+            req, done = item
+            done.set_result(self._apply(req))
+            return
+        if kind == "preload":
+            self._load_everything()
+            return
+        if kind == "release":
+            for rid in item:
+                self._sent.pop(rid, None)
+                self._resend.pop(rid, None)
+            if self._plan.local:
+                self._ckpt_q.put(("drop", item))
+            if self.model is not None:
+                self.model.release(item)
+            return
+        if self.model is None:
+            return
+        route = self._route
+        if route is None or item.epoch != route.epoch or item.epoch < self._announced:
+            self.stats["stale_dropped"] += 1
+            return  # reconfigured while queued
+        slots = [Slot(s.request_id, s.step, s.num_tokens, s.kv_length) for s in item.slots]
+        if not self._prepare_repeat(item.batch_id, slots):
+            return
+        start = time.perf_counter()
+        cache = self.model.cache
+        # KV lengths to roll back to if the pass fails (a prefill starts over anyway).
+        before = {s.request_id: s.kv_length for s in slots
+                  if s.kv_length and s.request_id in cache}
+        try:
+            if route.is_first:
+                out = self.model.forward(slots, token_ids=tensor_codec.decode_torch(item.token_ids))
+            else:
+                out = self.model.forward(slots, hidden=tensor_codec.decode_torch(item.hidden))
+        except Exception:
+            self.stats["errors"] += 1
+            log.exception("batch %d failed", item.batch_id)
+            # Layers that ran before the failure appended KV; cut every layer back to
+            # where the batch started, so a resend finds one consistent length.
+            for rid, n in before.items():
+                if rid in cache:
+                    cache.truncate(rid, n)
+            return
+        if STAGE_DELAY_S:
+            time.sleep(STAGE_DELAY_S)
+        self.stats["batches"] += 1
+        self.stats["tokens"] += sum(s.num_tokens for s in slots)
+        self.stats["compute_s"] += time.perf_counter() - start
+        self._out.put((route, item, out))
+        self._checkpoint(slots)
 
     def _load_everything(self) -> None:
         if self._full or self._preload is None:
