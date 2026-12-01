@@ -171,7 +171,8 @@ def e1(rows, out) -> str:
 def e2(rows, out) -> str:
     if not rows:
         return ""
-    faults = [r for r in rows if r["kind"] == "fault" and r["recovered"] == "True"]
+    scheduled = [r for r in rows if r["kind"] == "fault"]
+    faults = [r for r in scheduled if r["recovered"] == "True"]
     steady = [r for r in rows if r["kind"] == "steady"]
     contexts = sorted({int(r["context"]) for r in rows})
     configs = sorted({r["config"] for r in rows}, key=lambda c: (c[0], int(c[1:] or 0)))
@@ -247,11 +248,26 @@ def e2(rows, out) -> str:
                              med(num(r["checkpoint_mb"]) for r in st),
                              f"{sum(int(r['exact_requests']) for r in fs)}/"
                              f"{sum(int(r['requests']) for r in fs)}"])
-    return table("E2: checkpoint crossover", [
+    text = table("E2: checkpoint crossover", [
         "config", "prompt tokens", "killed after", "trials", "stall s",
         "after detection s", "restart wait s", "reconfigure s", "replay s",
         "KV kept", "tokens replayed", "steady tok/s", "checkpoint MB", "same as no failure"],
         body)
+    # Rows from the first run (Nov 8) have no "rep" column; the re-run added --reps.
+    first = [r for r in faults if "rep" not in r]
+    missed = [r for r in scheduled if r["recovered"] != "True"]
+    note = (f"Trials counts kills that fired and led to a recovery: {len(faults)} of the "
+            f"{len(scheduled)} scheduled, {sum(int(r['requests']) for r in faults)} responses. ")
+    if missed:
+        cells = "; ".join(sorted({f"{r['config']} at {r['context']} tokens, step {r['fail_at']}"
+                                  for r in missed}))
+        note += (f"In the other {len(missed)} ({cells}) the kill never fired: the first run "
+                 "killed only when the first request reached that step, and it had already "
+                 "finished. ")
+    if first and len(first) < len(faults):
+        note += (f"{len(first)} of the {len(faults)} trials come from that first run, recorded "
+                 "before the kill-trigger fix; the rest from the re-run.")
+    return text + note.rstrip() + "\n\n"
 
 
 # ---------------------------------------------------------------------- E3
@@ -613,6 +629,18 @@ def e6_run(rows, out, name, title, profiles, calibration) -> str:
         "split", "layers per stage", "runs", "tok/s", "vs equal", "slowest stage ms",
         "slowest by profile ms", "slowest by calibrated model ms", "exact",
         "token match rate"], body)
+    # With a few runs per split, a split differs from the equal split only if their run
+    # ranges are apart; overlapping ranges mean the "vs equal" median is within noise.
+    equal = [num(r["throughput_tok_s"]) for r in by.get("equal", [])]
+    if equal and len(splits) > 1:
+        lo, hi = min(equal), max(equal)
+        apart = [SPLIT_NAME[s] for s in splits if s != "equal"
+                 and (max(num(r["throughput_tok_s"]) for r in by[s]) < lo
+                      or min(num(r["throughput_tok_s"]) for r in by[s]) > hi)]
+        text += f"Run-to-run spread: the equal split's runs ran {lo:.0f}–{hi:.0f} tok/s. "
+        text += (f"Runs apart from that range: {', '.join(apart)}.\n\n" if apart else
+                 "Every other split's runs overlap that range, so no \"vs equal\" figure "
+                 "above is beyond run-to-run noise.\n\n")
     if profiles:
         prow = []
         factors = (calibration or {}).get("factors", {})

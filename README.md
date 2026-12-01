@@ -2,7 +2,7 @@
 
 A fault-tolerant pipeline-parallel LLM inference service. Distributed Systems major project, Project 55 (Team 60): Rohan Agarwal, Aman Uniyal.
 
-RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or two, and keeps serving when a stage crashes, a stage pauses and later resumes, or the coordinator restarts. Output stays exactly-once and in order, and matches single-process greedy decoding.
+RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or two, and keeps serving when a stage crashes, a stage pauses and later resumes, or the coordinator restarts. Output stays exactly-once and in order. With fp32 activations between stages (the default), it matches single-process greedy decoding token for token: guaranteed one request at a time on one GPU type, and exact in every batched and mixed-GPU run we did as well. fp16 activations can change a token (see [Scope and limitations](#scope-and-limitations)).
 
 ## Docs
 
@@ -19,6 +19,13 @@ RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or t
 - Phase 3 (recovery strategies and durability): strategies B and C, write-ahead log with coordinator restart and stream resume, delay/drop proxy with micro-batch retries, Qwen2.5-1.5B. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase3/`).
 - Phase 4 (experiments): E1–E5 done Nov 8 on RTX 2080 Ti, every response exact under every fault (`results/experiments/`, figures and tables in `results/plots/`). E5n (network cost and failover across two nodes) and E6 (placement on mixed GPUs) done Nov 19 as two-job runs: the network cost nothing measurable, and no layer split beat the run-to-run spread, since stages are CPU-bound.
 - Phase 5 (report and demo): done Nov 8, updated Nov 19 with E5n and E6. Demo verified on Ada (`slurm/demo.sbatch`); report linked above.
+
+## Scope and limitations
+
+- **Exactness.** The guarantee covers fp32 activations (`[model] wire_dtype = "float32"`, the default). fp16 activations halve the traffic between stages, but rounding on the wire can flip a greedy choice: 96/96 exact on one node (E5), but 31 of 32 requests exact in each of the six two-node runs (186/192, 98.8% of tokens matching; E5n). No recovery changed a token in any run.
+- **Backpressure** is the fixed window of micro-batches in flight (`[scheduler] microbatches`, default one per stage). Credit-based flow control (tier 3 in the plan) is not implemented: `GrantCredit` in the protocol returns UNIMPLEMENTED, and the queue of requests waiting to be scheduled has no size limit.
+- **Placement.** Each config fixes the stages' layer ranges. GPU-aware placement (`relaylm/placement.py`, `scripts/profile_layers.py`) is an offline tool used by E6; the launcher does not call it. In E6 no split beat the run-to-run spread, so the efficiency goal is met by continuous batching (2.3× in E4) but not by placement.
+- **Models.** Qwen2 architecture only (Qwen2.5-0.5B and 1.5B). TinyLlama (tier 3) was dropped.
 
 ## How recovery works
 
