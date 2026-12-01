@@ -104,7 +104,7 @@ Two-node runs (Nov 19) and what they found:
 ## Phase 5: report and demo (Nov 27–29)
 
 - [x] Live demo script, kill a stage while the client stream continues — `scripts/demo.py` (kills a stage and the coordinator mid-stream, then checks the output against a fault-free run); on Ada (`slurm/demo.sbatch`, gnode059): stage kill 3.2 s, coordinator kill 6.2 s, output identical to a fault-free run
-- [x] Report covering design, guarantees, failure model, results and limitations — https://claude.ai/artifact/CRkz8JZqSrAAfw47eZ7s3U (charts drawn from the experiment CSVs)
+- [x] Report covering design, guarantees, failure model, results and limitations — `docs/RelayLM_report.pdf` (exported Dec 1 from https://claude.ai/artifact/CRkz8JZqSrAAfw47eZ7s3U; charts drawn from the experiment CSVs)
 - [x] README with local and SLURM one-command launch
 
 ## Open questions

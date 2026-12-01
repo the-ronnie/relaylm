@@ -8,7 +8,7 @@ RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or t
 
 - [Project plan and scope review](docs/PLAN.md): corrections to the scope report, revised scope tiers, timeline, experiments, risks
 - [Checklist](CHECKLIST.md): phase-by-phase tasks and gates
-- [Report](https://claude.ai/artifact/CRkz8JZqSrAAfw47eZ7s3U): design, guarantees, failure model, results and limitations
+- [Report (PDF)](docs/RelayLM_report.pdf): design, guarantees, failure model, results and limitations; the [live version](https://claude.ai/artifact/CRkz8JZqSrAAfw47eZ7s3U) may be newer than this export (Dec 1)
 - [Experiment results](results/plots/summary.md): every table from the experiment CSVs, figures beside it
 
 ## Status
@@ -18,7 +18,7 @@ RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or t
 - Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti with Qwen2.5-0.5B (`results/phase2/`).
 - Phase 3 (recovery strategies and durability): strategies B and C, write-ahead log with coordinator restart and stream resume, delay/drop proxy with micro-batch retries, Qwen2.5-1.5B. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase3/`).
 - Phase 4 (experiments): E1–E5 done Nov 8 on RTX 2080 Ti, every response exact under every fault (`results/experiments/`, figures and tables in `results/plots/`). E5n (network cost and failover across two nodes) and E6 (placement on mixed GPUs) done Nov 19 as two-job runs: the network cost nothing measurable, and no layer split beat the run-to-run spread, since stages are CPU-bound.
-- Phase 5 (report and demo): done Nov 8, updated Nov 19 with E5n and E6. Demo verified on Ada (`slurm/demo.sbatch`); report linked above.
+- Phase 5 (report and demo): done Nov 8, updated Nov 19 with E5n and E6. Demo verified on Ada (`slurm/demo.sbatch`); report in `docs/RelayLM_report.pdf`.
 
 ## Scope and limitations
 
