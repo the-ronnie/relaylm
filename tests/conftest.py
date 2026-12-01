@@ -14,12 +14,27 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def free_ports(n: int) -> list[int]:
+    """n distinct free ports: all held open while choosing, so the OS can't hand the
+    same one out twice (separate free_port() calls sometimes did)."""
+    socks = []
+    try:
+        for _ in range(n):
+            s = socket.socket()
+            socks.append(s)
+            s.bind(("localhost", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
 def config_dict(model: str, heartbeat=0.05, lease=0.3, margin=0.1, ports=None,
                 microbatches=0, num_layers=TINY_LAYERS, replay="exact",
                 step_timeout=30.0, max_new_tokens=16, recovery=None, coordinator=None,
                 timing=None, proxy=None) -> dict:
     """3 stages plus standby on localhost, fast timing so tests finish quickly."""
-    ports = ports or [free_port() for _ in range(5)]
+    ports = ports or free_ports(5)
     cuts = [0, num_layers // 3, 2 * num_layers // 3, num_layers]
     workers = [
         {"id": f"stage{i}", "role": "stage", "host": "localhost", "port": ports[i + 1],

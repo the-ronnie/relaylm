@@ -15,7 +15,7 @@ from relaylm import twonode
 from relaylm.client import generate
 from relaylm.launch import Cluster
 from relaylm.rpc import relaylm_pb2_grpc as pb_grpc
-from tests.conftest import config_dict, free_port, to_toml
+from tests.conftest import config_dict, free_ports, to_toml
 
 OTHER = "127.0.0.2"
 
@@ -86,7 +86,7 @@ def test_a_second_agent_in_the_same_directory_is_the_one_reached(tmp_path):
 @pytest.mark.integration
 def test_one_cluster_across_two_launchers(tmp_path, tiny_ckpt):
     data = config_dict(tiny_ckpt, heartbeat=0.1, lease=1.0, margin=0.3,
-                       ports=[free_port() for _ in range(5)])
+                       ports=free_ports(5))
     for w in data["workers"]:
         if w["id"] in ("stage2", "standby"):
             w["host"] = OTHER
@@ -122,7 +122,7 @@ def test_a_session_stops_its_own_processes_when_the_tail_cannot_start(tmp_path, 
 
     config = tmp_path / "cluster.toml"
     config.write_text(to_toml(config_dict(tiny_ckpt, heartbeat=0.1, lease=1.0, margin=0.3,
-                                          ports=[free_port() for _ in range(5)])))
+                                          ports=free_ports(5))))
 
     class BrokenTail:
         host = OTHER

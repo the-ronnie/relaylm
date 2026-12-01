@@ -1,7 +1,7 @@
 """Delay/drop proxy: sits in front of RelayLM processes and forwards their gRPC calls,
 adding delay and dropping some messages, from a seeded random generator.
 
-    python -m relaylm.proxy --config configs/faulty.toml [--stats logs/run/proxy.json]
+    python -m relaylm.proxy --config <config with a [proxy] section> [--stats logs/run/proxy.json]
 
 The [proxy] section of the config names the processes to put behind a proxy. For each,
 the proxy listens on its port + port_offset, and every other process connects there

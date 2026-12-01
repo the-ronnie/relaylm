@@ -10,7 +10,7 @@ import pytest
 from relaylm import faults
 from relaylm.client import generate, stub_for
 from relaylm.launch import Cluster, query_status
-from tests.conftest import config_dict, free_port, to_toml
+from tests.conftest import config_dict, free_ports, to_toml
 
 PROMPT = [5, 17, 42, 9, 77, 3]
 PROMPTS = [PROMPT, [1], [10, 20, 30], [64, 65]]
@@ -54,7 +54,7 @@ def test_kill_and_zombie_with_real_processes(tmp_path, tiny_ckpt):
     ref = {tuple(p): greedy_generate(hf, p, MAX_NEW, {TINY_EOS})[0] for p in PROMPTS}
     config = tmp_path / "cluster.toml"
     config.write_text(to_toml(config_dict(tiny_ckpt, heartbeat=0.1, lease=0.8, margin=0.2,
-                                          ports=[free_port() for _ in range(5)],
+                                          ports=free_ports(5),
                                           max_new_tokens=MAX_NEW)))
     plan = faults.FaultPlan(seed=7)
 

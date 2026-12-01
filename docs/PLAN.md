@@ -131,8 +131,10 @@ The schedule is the biggest risk. Each technical risk below has a cheaper fallba
 
 ## Open questions
 
-- [ ] What is the hard submission date? This plan assumes Nov 29. If it is Nov 22, freeze at tier 1 on Nov 17 and run experiments Nov 18–21.
-- [ ] Is any code already written (Project 38 baseline)? If so, Phase 1 shrinks.
-- [ ] Can the two-node allocation be booked for Nov 22–26 instead of Nov 16–22?
-- [ ] Which GPU type is the standby, and which node does it sit on?
-- [ ] After one promotion, does the system fall back to strategy A or bring up a new standby?
+Answered during the project; details in [CHECKLIST.md](../CHECKLIST.md#open-questions).
+
+- [x] What is the hard submission date? This plan assumes Nov 29. If it is Nov 22, freeze at tier 1 on Nov 17 and run experiments Nov 18–21. — Dec 1
+- [x] Is any code already written (Project 38 baseline)? If so, Phase 1 shrinks. — No
+- [x] Can the two-node allocation be booked for Nov 22–26 instead of Nov 16–22? — Not needed: two jobs gave two nodes
+- [x] Which GPU type is the standby, and which node does it sit on? — The fourth GPU of the stages' node, same type
+- [x] After one promotion, does the system fall back to strategy A or bring up a new standby? — A new standby

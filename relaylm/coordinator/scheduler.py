@@ -13,8 +13,9 @@ so a stream that drops can attach again and continue from any step. With a write
 log, a token becomes visible only once it is durable.
 
 Lost messages: a micro-batch with no result after retry_after_s is sent again, with the
-same epoch and batch id. Stages recognise the repeat and resend their output instead of
-computing it twice; the coordinator accepts each batch's result once.
+same epoch and batch id. A stage that already applied it cuts its KV back and computes it
+again (same inputs, same outputs), so a loss further down the pipeline is repaired too;
+the coordinator accepts each batch's result once.
 
 Recovery: when the coordinator declares a failure it pauses the scheduler, which forgets
 every micro-batch in flight and rejects results of the old epoch. Once the new epoch is

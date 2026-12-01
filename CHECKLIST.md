@@ -93,6 +93,12 @@ Two-node runs (Nov 19) and what they found:
 - On a CPU-only machine each stage splits the cores among the stages on its own host; a stage placed on another host (127.0.0.2 in the dry run) counts itself alone, and two stages oversubscribed the cores 25×. GPU stages use one thread, so the Ada runs are unaffected; dry runs set `RELAYLM_TORCH_THREADS`.
 - E6: a one-off profile on a shared node can be wrong; calibrating it on a live run of the equal split before choosing a split was added after the first run.
 - Audit (Dec 1): a request's last tokens and its finish are separate log records, so a coordinator killed between the two restarted that request as running, and it generated past EOS or one token past `max_new_tokens`. Never seen in a run (every coordinator-kill run stayed exact); `restore_requests` now finishes such a request, with a test in `tests/test_scheduler.py`.
+- Audit (Dec 1), robustness, none seen in a run, each with a test:
+  - Every client stream held one of the coordinator's 64 server threads, which heartbeats share, so about 60 open streams could starve heartbeats and get healthy workers fenced. Streams are now capped (`max_client_streams`, refused past it) with 16 threads kept for workers.
+  - A forward pass that failed partway (an out-of-memory error, say) left some layers' KV one step longer than others, and the resend then ran attention over duplicated keys. Every layer is now cut back to where the batch started.
+  - An exception could end the coordinator's control thread (detection and recovery stopped for good) or a stage's compute thread (a stage that still heartbeats but never computes), and a Reconfigure waited for that thread with no timeout. Both threads now log and carry on, and Reconfigure gives up after `reconfigure_timeout_s`.
+  - A disk error in the write-ahead log's writer stopped it silently, so no token became visible again. The coordinator now exits with code 4 and the launcher restarts it from the log.
+  - A delayed heartbeat from an older incarnation could replace the newer member; it is now refused. The tiny test model gave nearly the same tokens for every prompt, so its weights are now larger (0.2 initialisation) and every prompt gives a different sequence.
 - Review after the runs: a session whose tail failed to start left the head's coordinator and stages running (`__exit__` does not run when `__enter__` raises), holding their ports for the next session. It never happened in a run; fixed in 64a1f96 with a test.
 
 ## Phase 5: report and demo (Nov 27–29)

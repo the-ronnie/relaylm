@@ -17,7 +17,6 @@ import concurrent.futures as cf
 import threading
 import time
 
-import grpc
 import pytest
 
 torch = pytest.importorskip("torch")

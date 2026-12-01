@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from relaylm import launch
-from tests.conftest import config_dict, free_port, to_toml
+from tests.conftest import config_dict, free_ports, to_toml
 
 
 def run_launcher(tmp_path, tiny_ckpt, ports, duration="3"):
@@ -23,7 +23,7 @@ def run_launcher(tmp_path, tiny_ckpt, ports, duration="3"):
 
 @pytest.mark.integration
 def test_launcher_check_passes(tmp_path, tiny_ckpt):
-    result = run_launcher(tmp_path, tiny_ckpt, [free_port() for _ in range(5)])
+    result = run_launcher(tmp_path, tiny_ckpt, free_ports(5))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "pipeline ready" in result.stdout
     assert "cluster check: PASS" in result.stdout
@@ -33,7 +33,7 @@ def test_launcher_check_passes(tmp_path, tiny_ckpt):
 
 @pytest.mark.integration
 def test_launcher_check_fails_when_a_worker_crashes(tmp_path, tiny_ckpt):
-    ports = [free_port() for _ in range(5)]
+    ports = free_ports(5)
     with socket.socket() as busy:  # stage1 cannot bind its port and exits
         busy.bind(("", ports[2]))
         busy.listen()
