@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import queue
 import signal
 import threading
@@ -76,6 +77,8 @@ log = logging.getLogger("coordinator")
 
 RPC_TIMEOUT_S = 10.0
 QUERY_TIMEOUT_S = 2.0
+# Server threads kept for worker calls and status queries beyond the client-stream cap.
+WORKER_RPC_THREADS = 16
 
 
 class Detokenizer:
@@ -210,6 +213,14 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
         """Start a request, or attach to one with the same client_request_id (running or
         finished) and stream its tokens after resume_from_step."""
         c = self.c
+        # A stream holds a server thread until it ends: cap them, so heartbeats and
+        # token reports always find a free thread.
+        if not c._client_streams.acquire(blocking=False):
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                          f"{c.config.coordinator.max_client_streams} client streams are "
+                          "open; try again later")
+        if not context.add_callback(c._client_streams.release):
+            c._client_streams.release()    # the RPC already ended
         if not c.ready.wait(timeout=60):
             context.abort(grpc.StatusCode.UNAVAILABLE, "pipeline is not configured yet")
         rid = request.client_request_id
@@ -280,7 +291,8 @@ class Coordinator:
         self.run_id = uuid.uuid4().hex[:12]   # checkpoints of other runs are never restored
         wal_path = config.coordinator.wal if wal is None else wal
         logged = wal_mod.load(wal_path) if wal_path else wal_mod.LogState()
-        self.wal = wal_mod.WriteAheadLog(wal_path) if wal_path else None
+        self.wal = (wal_mod.WriteAheadLog(wal_path, on_failure=self._log_failed)
+                    if wal_path else None)
         self.restarted = not logged.empty
 
         model_dir = resolve_model_dir(config.model.name, config.model.revision, weights=False)
@@ -306,7 +318,7 @@ class Coordinator:
         self.target: Placement | None = None    # strategy C: the standby of this epoch
         self._installing: list[Placement] = []   # the pipeline a Reconfigure round targets
         self.recoveries: list[RecoveryRecord] = []
-        self.stats = {"heartbeats_rejected": 0, "reconfigure_attempts": 0,
+        self.stats = {"heartbeats_rejected": 0, "reconfigure_attempts": 0, "control_errors": 0,
                       "kv_fallbacks": 0}     # a stage lacked the KV asked for: kept none
         self._lock = threading.Lock()
         self._broken: Breakage | None = None
@@ -331,8 +343,13 @@ class Coordinator:
         self._channels_lock = threading.Lock()
         self._releases: queue.Queue = queue.Queue()
         self._port = config.coordinator.port if port is None else port
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=64),
-                                   options=SERVER_OPTIONS)
+        # Client streams get at most max_client_streams threads; the rest stay free for
+        # workers (Register, Heartbeat, ReportTokens), whatever the client load.
+        streams = config.coordinator.max_client_streams
+        self._client_streams = threading.BoundedSemaphore(streams)
+        self._server = grpc.server(
+            futures.ThreadPoolExecutor(max_workers=streams + WORKER_RPC_THREADS),
+            options=SERVER_OPTIONS)
         pb_grpc.add_CoordinatorServicer_to_server(CoordinatorService(self), self._server)
         self._stop = threading.Event()
         self._threads = [
@@ -486,38 +503,58 @@ class Coordinator:
                                                    reason)
         self._wake.set()
 
+    def _log_failed(self, error: BaseException) -> None:
+        """The write-ahead log can no longer write: stop, so the launcher restarts this
+        coordinator from what the log holds, instead of serving without durability."""
+        log.critical("write-ahead log failed (%s); exiting with code %d", error,
+                     cfg.EXIT_LOG_FAILED)
+        logging.shutdown()
+        os._exit(cfg.EXIT_LOG_FAILED)
+
     def _control(self) -> None:
+        # An exception in one pass (say a log append timing out during a recovery) must
+        # not end the thread: failure detection and recovery live here. The next pass
+        # retries; a recovery in progress stays declared until it completes.
+        while not self._stop.is_set():
+            try:
+                self._control_pass()
+            except Exception:
+                self.stats["control_errors"] += 1
+                log.exception("control thread: pass failed; retrying")
+                self._retry_at = self.membership.now() + 1.0
+                self._stop.wait(0.5)
+
+    def _control_pass(self) -> None:
         interval = self.config.timing.heartbeat_interval_s / 2
         step_timeout = self.config.timing.step_timeout_s
-        while not self._stop.is_set():
-            self._wake.wait(interval)
-            self._wake.clear()
-            if self._stop.is_set():
-                return
-            self._check_leases()
-            now = self.membership.now()
-            if not self.ready.is_set():
-                if self.restarted and any(p.incarnation for p in self.pipeline):
-                    # Wait one full lease so every live worker has re-registered, then
-                    # recover from the logged pipeline (correction 6 of the plan).
-                    t = self.config.timing
-                    if now - self._started_at >= t.lease_s + t.safety_margin_s:
-                        self.ready.set()
-                        self.declare_broken("coordinator restarted")
-                        for rid in self._restored:     # clients can attach from now on
-                            self._cancel_later(rid)
-                elif now >= self._retry_at:
-                    self._configure_initial()
-                continue
-            age = self.scheduler.oldest_inflight_age()
-            if age > step_timeout and self._broken is None:
-                self.declare_broken(f"no result for a micro-batch after {age:.1f}s")
-            if self._broken is None and now >= self._retry_at:
-                standby = self._new_standby()
-                if standby is not None:
-                    self.declare_broken(f"new standby {standby.worker_id}", planned=True)
-            if self._broken is not None and now >= self._retry_at:
-                self._recover()
+        self._wake.wait(interval)
+        self._wake.clear()
+        if self._stop.is_set():
+            return
+        self._check_leases()
+        now = self.membership.now()
+        if not self.ready.is_set():
+            if self.restarted and any(p.incarnation for p in self.pipeline):
+                # Wait one full lease so every live worker has re-registered, then
+                # recover from the logged pipeline (correction 6 of the plan).
+                t = self.config.timing
+                if now - self._started_at >= t.lease_s + t.safety_margin_s:
+                    self.ready.set()
+                    self.declare_broken("coordinator restarted")
+                    for rid in self._restored:     # clients can attach from now on
+                        self._cancel_later(rid)
+            elif now >= self._retry_at:
+                self._configure_initial()
+            return
+        age = self.scheduler.oldest_inflight_age()
+        if age > step_timeout and self._broken is None:
+            self.declare_broken(f"no result for a micro-batch after {age:.1f}s")
+        if self._broken is None and now >= self._retry_at:
+            standby = self._new_standby()
+            if standby is not None:
+                self.declare_broken(f"new standby {standby.worker_id}", planned=True)
+        if self._broken is not None and now >= self._retry_at:
+            self._recover()
 
     def _check_leases(self) -> None:
         now = self.membership.now()

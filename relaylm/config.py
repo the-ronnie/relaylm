@@ -15,6 +15,9 @@ STRATEGIES = ("A", "B", "C")
 # Exit code of a worker whose incarnation the coordinator declared failed. The launcher
 # restarts it; it is not a crash.
 EXIT_FENCED = 3
+# Exit code of a coordinator that can no longer write its log: it stops rather than run
+# on without durability, and the launcher restarts it from what the log holds.
+EXIT_LOG_FAILED = 4
 
 
 class ConfigError(ValueError):
@@ -109,6 +112,11 @@ class CoordinatorConfig:
     # come back (resume_from_step); then it is cancelled.
     resume_grace_s: float = 10.0
     proxy_port: int | None = None      # others connect here when behind the proxy
+    # Client streams (Submit) open at once; more are refused with RESOURCE_EXHAUSTED.
+    # Each holds a server thread for its whole generation, so the cap keeps threads free
+    # for heartbeats and token reports: without it, enough clients starve the heartbeats
+    # and healthy workers are declared failed.
+    max_client_streams: int = 64
 
     @property
     def address(self) -> str:
@@ -202,6 +210,7 @@ def parse(data: dict, source: Path | None = None) -> ClusterConfig:
         coordinator = CoordinatorConfig(
             host=_host(c["host"]), port=int(c["port"]), wal=c.get("wal", ""),
             resume_grace_s=float(c.get("resume_grace_s", 10.0)),
+            max_client_streams=int(c.get("max_client_streams", 64)),
             proxy_port=int(c["port"]) + proxy.port_offset
             if "coordinator" in proxy.targets else None)
         workers = tuple(
@@ -292,6 +301,8 @@ def validate(config: ClusterConfig) -> None:
         raise ConfigError("lease_s must cover at least two heartbeat intervals")
     if t.retry_after_s < 0 or config.coordinator.resume_grace_s < 0:
         raise ConfigError("retry_after_s and resume_grace_s must be >= 0")
+    if config.coordinator.max_client_streams < 1:
+        raise ConfigError("coordinator.max_client_streams must be >= 1")
     if t.step_timeout_s <= t.lease_s + t.safety_margin_s or t.reconfigure_timeout_s <= 0:
         raise ConfigError("step_timeout_s must be longer than lease_s + safety_margin_s, "
                           "so leases catch crashes first")

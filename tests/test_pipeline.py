@@ -132,3 +132,61 @@ def test_stale_epoch_batch_is_refused(cluster):
     _, workers, _, _ = cluster
     ack = workers[0].runtime.forward(pb.ForwardBatch(epoch=0, batch_id=999))
     assert not ack.accepted and ack.current_epoch == 1
+
+
+def test_client_streams_beyond_the_cap_are_refused(tiny_ckpt):
+    """Each stream holds a server thread; past the cap a new one is refused instead of
+    taking the threads heartbeats need."""
+    coordinator, workers, channel, stub = start_cluster(
+        tiny_ckpt, coordinator={"max_client_streams": 2, "resume_grace_s": 0.0})
+    try:
+        open_calls = []
+        for rid in ("a", "b"):
+            call = stub.Submit(pb.SubmitRequest(client_request_id=rid,
+                                                prompt_token_ids=[1, 2, 3],
+                                                max_new_tokens=400))
+            next(call)                      # streaming: it holds its thread now
+            open_calls.append(call)
+        with pytest.raises(grpc.RpcError) as e:
+            list(stub.Submit(pb.SubmitRequest(prompt_token_ids=[4], max_new_tokens=2)))
+        assert e.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        open_calls[0].cancel()              # frees its slot
+        deadline = time.time() + 5
+        while True:
+            try:
+                done = list(stub.Submit(pb.SubmitRequest(prompt_token_ids=[4],
+                                                         max_new_tokens=2)))
+                break
+            except grpc.RpcError as err:
+                assert err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+                assert time.time() < deadline, "the cancelled stream never freed its slot"
+                time.sleep(0.05)
+        assert done[-1].finished
+        assert coordinator.recoveries == []  # heartbeats kept flowing throughout
+    finally:
+        stop_cluster(coordinator, workers, channel)
+
+
+def test_control_thread_survives_a_failing_pass(tiny_ckpt, hf, monkeypatch):
+    """Detection and recovery run on the control thread; an exception in one pass is
+    logged and retried, not fatal."""
+    coordinator, workers, channel, stub = start_cluster(tiny_ckpt)
+    try:
+        check, failures = coordinator._check_leases, iter(range(2))
+
+        def flaky():
+            if next(failures, None) is not None:
+                raise TimeoutError("write-ahead log did not sync in time (simulated)")
+            check()
+
+        monkeypatch.setattr(coordinator, "_check_leases", flaky)
+        deadline = time.time() + 5
+        while coordinator.stats["control_errors"] < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        assert coordinator.stats["control_errors"] == 2
+        assert any(t.name == "control" and t.is_alive() for t in coordinator._threads)
+        prompt = PROMPTS[0]
+        out = list(stub.Submit(pb.SubmitRequest(prompt_token_ids=prompt, max_new_tokens=8)))
+        assert [e.token_id for e in out if e.step] == hf_generate(hf, prompt, 8, {TINY_EOS})[0]
+    finally:
+        stop_cluster(coordinator, workers, channel)
