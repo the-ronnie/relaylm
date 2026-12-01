@@ -44,7 +44,7 @@ plt.rcParams.update({
 
 
 SETUP_COLORS = {"3stage-mb3": "#6250d6", "1stage-mb1": "#52514e", "3stage-static": "#8a8984"}
-SETUP_NAMES = {"1stage-mb1": "1 stage", "3stage-mb3": "3 stages, continuous batching",
+SETUP_NAMES = {"1stage-mb1": "1-stage RelayLM (one GPU)","3stage-mb3": "3 stages, continuous batching",
                "3stage-static": "3 stages, static batching"}
 
 
@@ -222,9 +222,15 @@ def e2(rows, out) -> str:
         ax.axhline(0, color=INK_2, linewidth=0.8)
         ax.set_xticks(range(len(contexts)), [f"{c} tokens" for c in contexts])
         ax.set_ylabel("throughput vs strategy A (%)")
-        ax.set_title("Steady-state cost of checkpointing (median of 3 runs; spread up to ±10%)", loc="left")
+        # Widest run-to-run range of any one setup, as a share of its median.
+        spread = max((max(t) - min(t)) / med(t) * 100
+                     for c in configs for ctx in contexts
+                     for t in [[num(r["throughput_tok_s"]) for r in steady
+                                if r["config"] == c and int(r["context"]) == ctx]] if t)
+        ax.set_title(f"Steady-state cost of checkpointing\n(median of 3 runs; one setup's "
+                     f"runs span up to {spread:.0f}% of its median)", loc="left")
         ax.grid(axis="x", visible=False)
-        ax.legend(ncol=len(others), loc="lower left", bbox_to_anchor=(0, 1.08), fontsize=8)
+        ax.legend(ncol=len(others), loc="upper center", bbox_to_anchor=(0.5, -0.12), fontsize=8)
         ax.margins(y=0.12)
         save(fig, out, "e2_overhead")
 
@@ -324,7 +330,7 @@ def e3(rows, out) -> str:
         ax.set_title("Lost and delayed messages: throughput", loc="left")
         ax.legend()
         save(fig, out, "e3_drop")
-        text += table("E3b: delay/drop proxy on Forward and ReportTokens", [
+        text += table("E3b: delay/drop proxy on Forward and ReportTokens (one run per level)", [
             "drop", "delay ms", "exact", "client errors", "batches resent",
             "repeated results refused", "stages recomputed a repeat", "reconfigurations",
             "tok/s"],
@@ -334,7 +340,7 @@ def e3(rows, out) -> str:
              for r in sorted(drops, key=lambda r: (num(r["drop"]), num(r["delay_ms"])))])
     hb = [r for r in rows if r["test"] == "heartbeat-drop"]
     if hb:
-        text += table("E3c: lost heartbeats (each declared worker exits and is restarted)", [
+        text += table("E3c: lost heartbeats (each declared worker exits and is restarted; one run per level)", [
             "heartbeats dropped", "false failure declarations", "of which recoveries",
             "exact", "client errors", "tok/s", "longest client gap s"],
             [[num(r["drop"]), r["false_failures"], r["recovered"],
@@ -382,17 +388,20 @@ def e4(rows, out) -> str:
         axes[1].set_title("Open loop: tail latency", loc="left")
         axes[0].legend(fontsize=8)
         save(fig, out, "e4_latency")
-    body = [[s, med(num(r["throughput_tok_s"]) for r in closed if r["setup"] == s),
+    body = [[s, sum(r["setup"] == s for r in closed),
+             med(num(r["throughput_tok_s"]) for r in closed if r["setup"] == s),
              med(num(r["ttft_ms_p50"]) for r in closed if r["setup"] == s),
              med(num(r["ttft_ms_p99"]) for r in closed if r["setup"] == s),
              med(num(r["latency_s_p50"]) for r in closed if r["setup"] == s),
              med(num(r["latency_s_p99"]) for r in closed if r["setup"] == s)]
             for s in setups]
-    text = table("E4a: closed loop", ["setup", "tok/s", "TTFT p50 ms", "TTFT p99 ms",
+    text = table("E4a: closed loop", ["setup", "runs", "tok/s", "TTFT p50 ms", "TTFT p99 ms",
                                       "latency p50 s", "latency p99 s"], body)
+    text += ("`1stage-mb1` is the single-GPU baseline: RelayLM with one stage, still behind "
+             "the coordinator and gRPC, not a bare model process.\n\n")
     if opened:
-        text += table("E4b: open loop", ["setup", "offered req/s", "tok/s", "TTFT p50 ms",
-                                         "TTFT p99 ms", "latency p99 s"],
+        text += table("E4b: open loop (one run per rate)", [
+            "setup", "offered req/s", "tok/s", "TTFT p50 ms", "TTFT p99 ms", "latency p99 s"],
                       [[r["setup"], num(r["rate"]), num(r["throughput_tok_s"]),
                         num(r["ttft_ms_p50"]), num(r["ttft_ms_p99"]), num(r["latency_s_p99"])]
                        for r in opened])

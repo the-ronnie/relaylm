@@ -79,7 +79,7 @@ Trials counts kills that fired and led to a recovery: 130 of the 135 scheduled, 
 | 3 | 3 | 3 | 2.58 | 3/3 | 0 | 0 |
 | 4 | 3 | 3 | 2.68 | 3/3 | 0 | 0 |
 
-### E3b: delay/drop proxy on Forward and ReportTokens
+### E3b: delay/drop proxy on Forward and ReportTokens (one run per level)
 
 | drop | delay ms | exact | client errors | batches resent | repeated results refused | stages recomputed a repeat | reconfigurations | tok/s |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -96,7 +96,7 @@ Trials counts kills that fired and led to a recovery: 130 of the 135 scheduled, 
 | 0.1 | 5 | 20/20 | 0 | 84 | 0 | 115 | yes | 13.4 |
 | 0.1 | 20 | 20/20 | 0 | 85 | 0 | 117 | no | 15.4 |
 
-### E3c: lost heartbeats (each declared worker exits and is restarted)
+### E3c: lost heartbeats (each declared worker exits and is restarted; one run per level)
 
 | heartbeats dropped | false failure declarations | of which recoveries | exact | client errors | tok/s | longest client gap s |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -107,23 +107,25 @@ Trials counts kills that fired and led to a recovery: 130 of the 135 scheduled, 
 
 ### E4a: closed loop
 
-| setup | tok/s | TTFT p50 ms | TTFT p99 ms | latency p50 s | latency p99 s |
-| --- | --- | --- | --- | --- | --- |
-| 1stage-mb1 | 50.9 | 739 | 38984 | 38.7 | 48.7 |
-| 2stage-mb1 | 48.6 | 818 | 40595 | 40.5 | 51 |
-| 2stage-mb2 | 87.6 | 664 | 935 | 28.2 | 28.3 |
-| 2stage-mb3 | 87.6 | 718 | 919 | 28 | 28.3 |
-| 2stage-mb4 | 86.3 | 587 | 883 | 28.5 | 28.7 |
-| 2stage-mb6 | 77.1 | 645 | 964 | 31.8 | 32.2 |
-| 3stage-mb1 | 44.5 | 1265 | 43151 | 42.9 | 55.6 |
-| 3stage-mb2 | 89.5 | 720 | 928 | 27.6 | 27.7 |
-| 3stage-mb3 | 110 | 719 | 884 | 22.3 | 22.5 |
-| 3stage-mb4 | 116 | 554 | 762 | 21.3 | 21.4 |
-| 3stage-mb6 | 94.1 | 584 | 857 | 26.2 | 26.4 |
-| 3stage-static | 90.8 | 5651 | 5779 | 27.1 | 27.3 |
-| 3stage-one-at-a-time | 8.15 | 152379 | 293177 | 160 | 301 |
+| setup | runs | tok/s | TTFT p50 ms | TTFT p99 ms | latency p50 s | latency p99 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1stage-mb1 | 3 | 50.9 | 739 | 38984 | 38.7 | 48.7 |
+| 2stage-mb1 | 3 | 48.6 | 818 | 40595 | 40.5 | 51 |
+| 2stage-mb2 | 3 | 87.6 | 664 | 935 | 28.2 | 28.3 |
+| 2stage-mb3 | 3 | 87.6 | 718 | 919 | 28 | 28.3 |
+| 2stage-mb4 | 3 | 86.3 | 587 | 883 | 28.5 | 28.7 |
+| 2stage-mb6 | 3 | 77.1 | 645 | 964 | 31.8 | 32.2 |
+| 3stage-mb1 | 3 | 44.5 | 1265 | 43151 | 42.9 | 55.6 |
+| 3stage-mb2 | 3 | 89.5 | 720 | 928 | 27.6 | 27.7 |
+| 3stage-mb3 | 3 | 110 | 719 | 884 | 22.3 | 22.5 |
+| 3stage-mb4 | 3 | 116 | 554 | 762 | 21.3 | 21.4 |
+| 3stage-mb6 | 3 | 94.1 | 584 | 857 | 26.2 | 26.4 |
+| 3stage-static | 3 | 90.8 | 5651 | 5779 | 27.1 | 27.3 |
+| 3stage-one-at-a-time | 1 | 8.15 | 152379 | 293177 | 160 | 301 |
 
-### E4b: open loop
+`1stage-mb1` is the single-GPU baseline: RelayLM with one stage, still behind the coordinator and gRPC, not a bare model process.
+
+### E4b: open loop (one run per rate)
 
 | setup | offered req/s | tok/s | TTFT p50 ms | TTFT p99 ms | latency p99 s |
 | --- | --- | --- | --- | --- | --- |

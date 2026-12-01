@@ -15,7 +15,7 @@ RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or t
 
 - Phase 0 (setup): done Nov 7. Two-node runs need no booking: they run as two jobs (Nov 19).
 - Phase 1 (pipeline baseline): done Nov 7. Our own Qwen2 layer loop split across 3 stage processes over gRPC, continuous batching over several micro-batches in flight, streaming client.
-- Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase2/`).
+- Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti with Qwen2.5-0.5B (`results/phase2/`).
 - Phase 3 (recovery strategies and durability): strategies B and C, write-ahead log with coordinator restart and stream resume, delay/drop proxy with micro-batch retries, Qwen2.5-1.5B. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase3/`).
 - Phase 4 (experiments): E1–E5 done Nov 8 on RTX 2080 Ti, every response exact under every fault (`results/experiments/`, figures and tables in `results/plots/`). E5n (network cost and failover across two nodes) and E6 (placement on mixed GPUs) done Nov 19 as two-job runs: the network cost nothing measurable, and no layer split beat the run-to-run spread, since stages are CPU-bound.
 - Phase 5 (report and demo): done Nov 8, updated Nov 19 with E5n and E6. Demo verified on Ada (`slurm/demo.sbatch`); report linked above.
@@ -26,6 +26,8 @@ RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or t
 - **Backpressure** is the fixed window of micro-batches in flight (`[scheduler] microbatches`, default one per stage). Credit-based flow control (tier 3 in the plan) is not implemented: `GrantCredit` in the protocol returns UNIMPLEMENTED, and the queue of requests waiting to be scheduled has no size limit.
 - **Placement.** Each config fixes the stages' layer ranges. GPU-aware placement (`relaylm/placement.py`, `scripts/profile_layers.py`) is an offline tool used by E6; the launcher does not call it. In E6 no split beat the run-to-run spread, so the efficiency goal is met by continuous batching (2.3× in E4) but not by placement.
 - **Models.** Qwen2 architecture only (Qwen2.5-0.5B and 1.5B). TinyLlama (tier 3) was dropped.
+- **Coverage.** Every fault-injection run used GPUs of one type: all four GPUs of one node, or two RTX 2080 Ti nodes (E5n). Mixed GPUs ran only in E6, without faults or a standby. The Phase 2 gate ran on Qwen2.5-0.5B, the Phase 3 gate and E1–E6 on 1.5B. The E3 drop/delay and heartbeat-loss sweeps, the E4 open-loop sweep and E4 one-at-a-time ran once; the other experiments repeat each setting two to six times.
+- **Baselines.** E4's "1 stage" baseline is RelayLM with a single stage, still behind the coordinator and gRPC, not a bare HF process.
 
 ## How recovery works
 
