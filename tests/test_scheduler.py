@@ -7,7 +7,7 @@ import time
 import pytest
 
 from relaylm import tensor_codec
-from relaylm.coordinator.scheduler import Request, Scheduler, SchedulerSettings
+from relaylm.coordinator.scheduler import Request, Scheduler, SchedulerSettings, State
 from relaylm.rpc import relaylm_pb2 as pb
 
 EOS = 0
@@ -430,3 +430,21 @@ def test_nothing_sent_before_pipeline_configured():
         assert pipe.wait_batches(1)[0].epoch == 1
     finally:
         s.stop()
+
+
+def test_restart_finishes_requests_whose_fin_record_was_lost():
+    """A crash between a request's last "toks" record and its "fin" record: on restart
+    it must end where it ended, not generate past EOS or max_new_tokens."""
+    pipe = FakePipeline()
+    s = Scheduler(SchedulerSettings(2, 8, 4096, 4, 1000), {EOS}, pipe.send, pipe.release)
+    ended_eos = Request("eos", [1], max_new_tokens=10, generated=[5, 6, EOS])
+    ended_len = Request("len", [1], max_new_tokens=3, generated=[5, 6, 7])
+    midway = Request("mid", [1], max_new_tokens=10, generated=[5, 6])
+    s.restore_requests([ended_eos, ended_len, midway], [])
+    for r, reason in ((ended_eos, "eos"), (ended_len, "length")):
+        assert s.get(r.id).state is State.FINISHED
+        evs = events(r)
+        assert [e.token_id for e in evs] == r.generated
+        assert evs[-1].finished and evs[-1].finish_reason == reason
+    assert s.get("mid").state is State.RUNNING and midway.cursor == 2
+    assert not events(midway)[-1].finished

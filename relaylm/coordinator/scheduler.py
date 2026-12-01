@@ -298,8 +298,20 @@ class Scheduler:
 
     def restore_requests(self, running: list[Request], finished: list[Request]) -> None:
         """After a coordinator restart: requests from the log. Running ones go back into
-        groups (paused), so the recovery can keep the KV the stages still hold."""
+        groups (paused), so the recovery can keep the KV the stages still hold.
+
+        A request's last tokens and its "fin" record are separate log records, so a crash
+        between them leaves a request that ended (EOS, or max_new_tokens reached) looking
+        unfinished. It is finished here instead of generating past its end; the check is
+        the same on every restart, so the log needs no extra record."""
         with self._cv:
+            for r in running:
+                if r.generated and r.generated[-1] in self.eos_ids:
+                    r.finish_reason = "eos"
+                elif len(r.generated) >= r.max_new_tokens:
+                    r.finish_reason = "length"
+            finished = finished + [r for r in running if r.finish_reason in ("eos", "length")]
+            running = [r for r in running if r.finish_reason not in ("eos", "length")]
             for r in finished:
                 r.state, r.durable, r.finish_durable = State.FINISHED, len(r.generated), True
                 self._finished[r.id] = r
