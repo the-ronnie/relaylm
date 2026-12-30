@@ -1,33 +1,90 @@
 # RelayLM
 
-A fault-tolerant pipeline-parallel LLM inference service. Distributed Systems major project, Project 55 (Team 60): Rohan Agarwal, Aman Uniyal.
+**A pipeline-parallel LLM inference service that keeps streaming when its processes are killed.**
 
-RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or two, and keeps serving when a stage crashes, a stage pauses and later resumes, or the coordinator restarts. Output stays exactly-once and in order. With fp32 activations between stages (the default), it matches single-process greedy decoding token for token: guaranteed one request at a time on one GPU type, and exact in every batched and mixed-GPU run we did as well. fp16 activations can change a token (see [Scope and limitations](#scope-and-limitations)).
+RelayLM splits one decoder-only model across 3–4 GPU workers, on one node or two. `kill -9` a stage, freeze one and wake it up later, or kill the coordinator: every client still gets each token exactly once, in order, and the same text a single process would have produced. The layer loop, KV cache, batching and all the fault-tolerance logic are our own; there are no serving or consensus libraries underneath.
 
-## Docs
+Distributed Systems major project, Project 55 (Team 60): Rohan Agarwal, Aman Uniyal. Full write-up: [report (PDF, 19 pages)](docs/RelayLM_report.pdf).
 
-- [Project plan and scope review](docs/PLAN.md): corrections to the scope report, revised scope tiers, timeline, experiments, risks
-- [Checklist](CHECKLIST.md): phase-by-phase tasks and gates
-- [Report (PDF)](docs/RelayLM_report.pdf): design, guarantees, failure model, results and limitations; the [live version](https://claude.ai/artifact/CRkz8JZqSrAAfw47eZ7s3U) may be newer than this export (Dec 1)
-- [Experiment results](results/plots/summary.md): every table from the experiment CSVs, figures beside it
+## Results
 
-## Status
+Measured with Qwen2.5-1.5B on 11 GB GPUs (RTX 2080 Ti unless noted). Every number comes from the CSV and JSON files in [`results/`](results/); all tables are in [`results/plots/summary.md`](results/plots/summary.md).
 
-- Phase 0 (setup): done Nov 7. Two-node runs need no booking: they run as two jobs (Nov 19).
-- Phase 1 (pipeline baseline): done Nov 7. Our own Qwen2 layer loop split across 3 stage processes over gRPC, continuous batching over several micro-batches in flight, streaming client.
-- Phase 2 (fault-tolerance core): leases, epoch fencing, strategy A recovery (replay), fault scripts. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti with Qwen2.5-0.5B (`results/phase2/`).
-- Phase 3 (recovery strategies and durability): strategies B and C, write-ahead log with coordinator restart and stream resume, delay/drop proxy with micro-batch retries, Qwen2.5-1.5B. Gate passed Nov 8 on RTX 2080 Ti and GTX 1080 Ti (`results/phase3/`).
-- Phase 4 (experiments): E1–E5 done Nov 8 on RTX 2080 Ti, every response exact under every fault (`results/experiments/`, figures and tables in `results/plots/`). E5n (network cost and failover across two nodes) and E6 (placement on mixed GPUs) done Nov 19 as two-job runs: the network cost nothing measurable, and no layer split beat the run-to-run spread, since stages are CPU-bound.
-- Phase 5 (report and demo): done Nov 8, updated Nov 19 with E5n and E6. Demo verified on Ada (`slurm/demo.sbatch`); report in `docs/RelayLM_report.pdf`.
+| What we did | What happened |
+| --- | --- |
+| `kill -9` a serving worker, 172 times (E1, E2, E5n) | All 1,162 responses exact, no request lost |
+| `kill -9` the coordinator with 20 streams open (Phase 3 gate, both GPU types) | All 20 resumed from the write-ahead log and finished exact, nothing recomputed; longest gap 6.5–6.9 s |
+| Froze a stage for 0.5–4 s, 21 times (E3) | All exact. Past the 2.5 s lease the stage is replaced, so the stall stops at 3.0–3.5 s however long the pause |
+| Dropped up to 10% of pipeline messages (E3) | All exact. Lost work is resent, at a large cost in throughput (77 to 10–15 tokens/s) |
+| Dropped 70% of heartbeats (E3) | 45 false failures and no wrong token, but 3 of 4 requests gave up with an explicit error after ten recoveries |
+| Killed a stage whose standby was on another node (E5n) | 24 of 24 exact, median stall 3.3 s |
+| Ran 3 stages with 4 micro-batches in flight (E4) | 116 tokens/s, 2.3× one stage on one GPU (51). With 3 micro-batches, continuous batching gives 110 and static batching 91 |
+| Placed layers by GPU type (E6) | **No gain.** Stages are CPU-bound, so no split beat run-to-run noise |
 
-## Scope and limitations
+"Exact" means token for token: against single-process greedy decoding, or in E2 against the same run without a fault. The conditions are in [Scope and limitations](#scope-and-limitations).
 
-- **Exactness.** The guarantee covers fp32 activations (`[model] wire_dtype = "float32"`, the default). fp16 activations halve the traffic between stages, but rounding on the wire can flip a greedy choice: 96/96 exact on one node (E5), but 31 of 32 requests exact in each of the six two-node runs (186/192, 98.8% of tokens matching; E5n). No recovery changed a token in any run.
-- **Backpressure** is the fixed window of micro-batches in flight (`[scheduler] microbatches`, default one per stage). Credit-based flow control (tier 3 in the plan) is not implemented: `GrantCredit` in the protocol returns UNIMPLEMENTED, and the queue of requests waiting to be scheduled has no size limit. The coordinator does cap open client streams (`[coordinator] max_client_streams`, default 64) and refuses more with RESOURCE_EXHAUSTED, because each stream holds a server thread and enough of them would starve the workers' heartbeats.
-- **Placement.** Each config fixes the stages' layer ranges. GPU-aware placement (`relaylm/placement.py`, `scripts/profile_layers.py`) is an offline tool used by E6; the launcher does not call it. In E6 no split beat the run-to-run spread, so the efficiency goal is met by continuous batching (2.3× in E4) but not by placement.
-- **Models.** Qwen2 architecture only (Qwen2.5-0.5B and 1.5B). TinyLlama (tier 3) was dropped.
-- **Coverage.** Every fault-injection run used GPUs of one type: all four GPUs of one node, or two RTX 2080 Ti nodes (E5n). Mixed GPUs ran only in E6, without faults or a standby. The Phase 2 gate ran on Qwen2.5-0.5B, the Phase 3 gate and E1–E6 on 1.5B. The E3 drop/delay and heartbeat-loss sweeps, the E4 open-loop sweep and E4 one-at-a-time ran once; the other experiments repeat each setting two to six times.
-- **Baselines.** E4's "1 stage" baseline is RelayLM with a single stage, still behind the coordinator and gRPC, not a bare HF process.
+How long a client waits depends on what the replacement already has:
+
+![Client stall and tokens recomputed after kill -9, by recovery strategy](results/plots/e1_recovery.png)
+
+A replays the request, B restarts the stage from its checkpoint on disk, C promotes a hot standby. About 2.5 s of C's stall is the lease running out; the recovery itself takes about half a second (up to 1.8 s with 4096-token prompts) and doesn't grow with the tokens already generated:
+
+![Recovery time after detection, by prompt length and tokens generated](results/plots/e2_stall.png)
+
+## Architecture
+
+```mermaid
+flowchart LR
+    client([Clients]) <-->|"prompts, token streams"| coord["Coordinator<br/>scheduler, leases, epochs"]
+    coord --- wal[("Write-ahead log")]
+    coord -->|"micro-batches"| s0["Stage 0<br/>layers 0-9"]
+    s0 -->|"activations"| s1["Stage 1<br/>layers 10-18"]
+    s1 -->|"activations"| s2["Stage 2<br/>layers 19-27"]
+    s2 -->|"tokens"| coord
+    s0 -.->|"KV checkpoints"| standby["Hot standby<br/>all 28 layers, serves nothing"]
+    s1 -.-> standby
+    s2 -.-> standby
+```
+
+The coordinator, the three stages and the standby are separate processes that talk gRPC; each stage and the standby has its own GPU. Two ideas do most of the work:
+
+- **Leases detect, epochs protect.** A lease that runs out only starts a recovery. What keeps output correct is the epoch on every pipeline message: after a recovery, every receiver refuses older ones. A wrongly suspected or paused stage costs time, never a wrong token.
+- **Recompute exactly, then deduplicate.** The KV cache is rebuilt by the same operations in the same order as the first time, so recomputed tokens must match the ones already sent. They are compared, dropped, and the stream goes on.
+
+## Quick start (no GPU needed)
+
+You need conda. This installs Python 3.12 and CPU PyTorch in an environment called `relaylm`:
+
+```bash
+git clone https://github.com/the-ronnie/relaylm.git && cd relaylm
+scripts/setup_env.sh cpu
+conda activate relaylm
+python -m pytest -q        # all tests, on a tiny random model
+```
+
+Then watch it survive. The demo streams one long answer, kills a stage at token 20 and the coordinator at token 60, and checks the text against a fault-free run. The first run downloads Qwen2.5-0.5B from Hugging Face (about 2 GB of fp32 weights across the stages, and as much again for the standby):
+
+```bash
+python scripts/demo.py --config configs/local.toml --strategy C --kill stage1 --at 20 --kill coordinator --at 60
+```
+
+With four GPUs, leave out `--config` and `--strategy` to run it on Qwen2.5-1.5B (6.2 GB in fp32).
+
+To break things by hand, start a cluster and send it faults while a client streams:
+
+```bash
+# terminal 1: coordinator, 3 stages and a standby, with a restart supervisor
+python -m relaylm.launch --config configs/local.toml --strategy C --restart --wal logs/manual/c.wal --log-dir logs/manual
+
+# terminal 2, once the launcher says the cluster is ready
+python -m relaylm.client --prompt "The capital of France is" --max-new-tokens 200
+
+# terminal 3, while it streams
+python -m relaylm.faults --log-dir logs/manual kill stage1                # kill -9
+python -m relaylm.faults --log-dir logs/manual pause stage2 --seconds 4   # SIGSTOP, then SIGCONT
+```
+
+`kill coordinator` works too: the launcher restarts it from its log. This small client doesn't reconnect by itself, though; use `generate(..., resume=True)` from `relaylm.client`, as the demo does.
 
 ## How recovery works
 
@@ -55,20 +112,34 @@ A paused stage that resumes after being replaced (a zombie) is harmless: its mes
 - **Coordinator restart.** With a write-ahead log (`--wal path` or `[coordinator] wal`), every epoch is logged before it is sent, every request before its stream starts, and every token before a client sees it (one fsync per batch of results). A restarted coordinator reads the log, waits one full lease so every live worker has re-registered, then recovers from the last installed pipeline: stages still running the same process keep their KV, so requests continue where they were. Clients reconnect with their request id and `resume_from_step` (`generate(..., resume=True)`) and get exactly the tokens they are missing. The launcher restarts a coordinator that has a log.
 - **Lost or delayed messages.** gRPC runs over TCP, so loss only comes from the delay/drop proxy (`[proxy]` section, started by the launcher). A micro-batch with no result after `timing.retry_after_s` is sent again with the same epoch and batch id. A stage that already applied it cuts its KV back and computes it again (same inputs, same outputs), so a loss further down the pipeline is repaired too; the coordinator accepts one result per batch and per (request, step).
 
-## Setup
+## Scope and limitations
 
-Laptop (CPU only):
+- **Exactness.** The guarantee covers fp32 activations (`[model] wire_dtype = "float32"`, the default). fp16 activations halve the traffic between stages, but rounding on the wire can flip a greedy choice: 96/96 exact on one node (E5), but 31 of 32 requests exact in each of the six two-node runs (186/192, 98.8% of tokens matching; E5n). No recovery changed a token in any run.
+- **Backpressure** is the fixed window of micro-batches in flight (`[scheduler] microbatches`, default one per stage). Credit-based flow control (tier 3 in the plan) is not implemented: `GrantCredit` in the protocol returns UNIMPLEMENTED, and the queue of requests waiting to be scheduled has no size limit. The coordinator does cap open client streams (`[coordinator] max_client_streams`, default 64) and refuses more with RESOURCE_EXHAUSTED, because each stream holds a server thread and enough of them would starve the workers' heartbeats.
+- **Placement.** Each config fixes the stages' layer ranges. GPU-aware placement (`relaylm/placement.py`, `scripts/profile_layers.py`) is an offline tool used by E6; the launcher does not call it. In E6 no split beat the run-to-run spread, so the efficiency goal is met by continuous batching (2.3× in E4) but not by placement.
+- **Models.** Qwen2 architecture only (Qwen2.5-0.5B and 1.5B). TinyLlama (tier 3) was dropped.
+- **Coverage.** Every fault-injection run used GPUs of one type: all four GPUs of one node, or two RTX 2080 Ti nodes (E5n). Mixed GPUs ran only in E6, without faults or a standby. The Phase 2 gate ran on Qwen2.5-0.5B, the Phase 3 gate and E1–E6 on 1.5B. The E3 drop/delay and heartbeat-loss sweeps, the E4 open-loop sweep and E4 one-at-a-time ran once; the other experiments repeat each setting two to six times.
+- **Baselines.** E4's "1 stage" baseline is RelayLM with a single stage, still behind the coordinator and gRPC, not a bare HF process.
+
+## Reproducing the results
 
 ```bash
-source ~/miniforge3/etc/profile.d/conda.sh
-scripts/setup_env.sh cpu
-conda activate relaylm
+python -m relaylm.bench --requests 48 --max-new-tokens 64                 # load test against a running cluster
+python scripts/phase1_gate.py --config configs/local.toml                 # golden match + micro-batch speedup
+python scripts/phase2_gate.py --config configs/local.toml                 # kill -9, short pause, zombie
+python scripts/phase3_gate.py --config configs/qwen1.5b.toml              # strategies A/B/C, coordinator kill, proxy
+python scripts/experiments.py e1 --config configs/qwen1.5b.toml           # e1 to e5, CSVs in results/experiments/
+python scripts/plots.py                                                   # figures + summary.md in results/plots/
 ```
 
-Ada (run on the login node, which has internet):
+`configs/local.toml` loads Qwen2.5-0.5B; `configs/qwen1.5b.toml` loads Qwen2.5-1.5B, the model for the final runs.
+
+### On Ada
+
+Ada is IIIT Hyderabad's SLURM cluster, where every GPU result here was measured. Set up on the login node:
 
 ```bash
-git clone git@github.com:the-ronnie/relaylm.git ~/relaylm && cd ~/relaylm
+git clone https://github.com/the-ronnie/relaylm.git ~/relaylm && cd ~/relaylm
 source ~/miniforge3/etc/profile.d/conda.sh
 PIP_NO_CACHE_DIR=1 scripts/setup_env.sh cu118
 # "NoWritablePkgsDirError": your ~/.condarc points pkgs_dirs at a node-local path;
@@ -78,46 +149,17 @@ source scripts/ada_env.sh                 # every new shell: env, model cache, j
 
 Compute nodes don't mount `/share1` and can't reach the login node, but they do have internet: jobs download model weights into the node's local `/scratch/$USER/hf_cache` on first use.
 
-## Run
-
-```bash
-python -m pytest -q                                          # all tests (tiny random model, CPU)
-python -m relaylm.launch --config configs/local.toml         # coordinator + 3 stages + standby
-python -m relaylm.client --prompt "The capital of France is" # in another shell
-python -m relaylm.bench --requests 48 --max-new-tokens 64    # load test
-python scripts/phase1_gate.py --config configs/local.toml    # golden match + micro-batch speedup
-python scripts/phase2_gate.py --config configs/local.toml    # kill -9, short pause, zombie
-python scripts/phase3_gate.py --config configs/qwen1.5b.toml # strategies A/B/C, coordinator kill, proxy
-python scripts/demo.py --kill stage1 --at 20 --kill coordinator --at 60   # live demo, Qwen2.5-1.5B
-python scripts/experiments.py e1 --config configs/qwen1.5b.toml           # e1 to e5, CSVs in results/experiments/
-python scripts/plots.py                                      # figures + summary.md in results/plots/
-```
-
-Fault injection by hand, against a launcher started with `--restart` (process ids are in the log directory):
-
-```bash
-python -m relaylm.launch --config configs/local.toml --restart --log-dir logs/demo
-python -m relaylm.faults --log-dir logs/demo kill stage1                # kill -9
-python -m relaylm.faults --log-dir logs/demo pause stage2 --seconds 4   # SIGSTOP, then SIGCONT
-python -m relaylm.launch --config configs/local.toml --restart --strategy C --wal logs/demo/c.wal
-python -m relaylm.faults --log-dir logs/demo kill coordinator          # restarts from the log
-```
-
-`configs/local.toml` loads Qwen2.5-0.5B (about 2 GB of fp32 weights across the stages); `configs/qwen1.5b.toml` loads Qwen2.5-1.5B (6.2 GB), the model for the final runs. The launcher prints where each process logs; the cluster is ready once the coordinator has configured the pipeline (epoch 1) and, with strategy C, armed the standby.
-
-On Ada:
-
 ```bash
 mkdir -p logs/slurm
 sbatch --constraint=2080ti slurm/check_gpu.sbatch      # env check + golden outputs, RTX 2080 Ti
-sbatch --nodelist=gnode002 slurm/check_gpu.sbatch      # same on an untagged (GTX 1080 Ti) node
+sbatch --nodelist=gnode017 slurm/check_gpu.sbatch      # same on a GTX 1080 Ti node (these carry no tag)
 sbatch slurm/one_node.sbatch                           # cluster starts and heartbeats (Phase 0 gate)
 sbatch --constraint=2080ti slurm/phase1_gate.sbatch    # Phase 1 gate on one 4-GPU node
 sbatch --constraint=2080ti slurm/phase2_gate.sbatch    # Phase 2 gate (add --seed N to vary faults)
 sbatch --constraint=2080ti slurm/phase3_gate.sbatch    # Phase 3 gate on Qwen2.5-1.5B
 sbatch --constraint=2080ti slurm/experiment.sbatch e1  # one experiment (e1 to e5) per job
 slurm/twonode.sh e5n --trials 3                        # E5n over two nodes (two jobs, RTX 2080 Ti)
-slurm/twonode.sh e6                                    # E6: GTX 1080 Ti node + RTX 2080 Ti node
+HEAD_OPTS=--nodelist=gnode017 slurm/twonode.sh e6      # E6: GTX 1080 Ti node + RTX 2080 Ti node
 sbatch --constraint=2080ti slurm/demo.sbatch           # the demo, output in the job log
 python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080-ti}.jsonl
 ```
@@ -145,3 +187,21 @@ python scripts/compare_golden.py golden/Qwen--Qwen2.5-0.5B/{gtx-1080-ti,rtx-2080
 | `scripts/check_env.py` | GPU, PyTorch and determinism check |
 | `slurm/` | Ada job scripts |
 | `golden/` | Golden outputs per model and GPU type |
+
+## Project history
+
+Phases 1 to 3 each ended with a scripted gate that passed on both GPU types; the results are in `results/phase1/` to `results/phase3/`.
+
+| Phase | What it added | Done (2026) |
+| --- | --- | --- |
+| 0, setup | Protocol, environment, golden outputs from a single-process reference | Nov 7 |
+| 1, pipeline | Own Qwen2 layer loop over 3 stage processes, continuous batching, streaming client | Nov 7 |
+| 2, fault tolerance | Leases, epoch fencing, recovery by replay (A), fault scripts | Nov 8 |
+| 3, strategies and durability | Checkpoints (B), hot standby (C), write-ahead log, stream resume, delay/drop proxy | Nov 8 |
+| 4, experiments | E1–E5 on one node; E5n (two nodes) and E6 (mixed GPUs) as two-job runs | Nov 8, Nov 19 |
+| 5, report and demo | Report and live demo; a last audit fixed latent bugs that no run had hit | Nov 8, audit Dec 1 |
+
+- [Report (PDF)](docs/RelayLM_report.pdf): design, guarantees, failure model, results, the bugs testing found, limitations
+- [Experiment results](results/plots/summary.md): every table, with the figures beside it
+- [Checklist](CHECKLIST.md): tasks, gates and findings, phase by phase
+- [Project plan](docs/PLAN.md): the scope review the project started from, with its corrections and risks

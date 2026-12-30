@@ -142,7 +142,8 @@ def e1(rows, out) -> str:
         ax.set_title(title, loc="left")
         ax.set_ylabel(ylabel)
         ax.grid(axis="x", visible=False)
-    axes[0].legend(loc="upper left")
+    axes[0].set_ylim(top=axes[0].get_ylim()[1] * 1.15)  # room for the legend above the bars
+    axes[0].legend(loc="upper center", ncol=len(strategies), fontsize=8)
     save(fig, out, "e1_recovery")
 
     body = []
@@ -298,12 +299,12 @@ def e3(rows, out) -> str:
         det = [(x, d) for x, d in det if d is not None]
         axes[1].plot([x for x, _ in det], [d for _, d in det], marker="o", color=SERIES[0])
         axes[1].set_ylabel("time to declare failure (s)")
-        axes[1].set_ylim(bottom=0)
+        axes[1].set_ylim(0, 1.2 * max((d for _, d in det), default=1.0))
         axes[1].set_xlim(axes[0].get_xlim())
         for ax, title in [(axes[0], "Pause length vs failure declared"),
                           (axes[1], "Detection time when declared")]:
             ax.axvline(lease, color=INK_2, linestyle="--", linewidth=1)
-            ax.annotate("lease + margin", (lease, ax.get_ylim()[1]), xytext=(4, -12),
+            ax.annotate("lease + margin", (lease, ax.get_ylim()[0]), xytext=(4, 14),
                         textcoords="offset points", fontsize=8, color=INK_2)
             ax.set_xlabel("pause (s)")
             ax.set_title(title, loc="left")
