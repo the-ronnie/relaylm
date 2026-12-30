@@ -1,3 +1,5 @@
+import itertools
+import random
 import socket
 
 import pytest
@@ -8,25 +10,26 @@ from tests.tiny_model import make_tiny_checkpoint
 TINY_LAYERS = 6
 
 
+# Test ports come from below the range the OS hands to outgoing connections (32768 and up
+# on Linux): one from inside it can be taken between choosing it and binding it. The
+# counter only moves forward, so no port is chosen twice in a run.
+_PORTS = range(20000, 32000)
+_next_port = itertools.count(random.randrange(len(_PORTS)))
+
+
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("localhost", 0))
-        return s.getsockname()[1]
+    for i in _next_port:
+        port = _PORTS[i % len(_PORTS)]
+        with socket.socket() as s:
+            try:
+                s.bind(("", port))
+            except OSError:
+                continue
+            return port
 
 
 def free_ports(n: int) -> list[int]:
-    """n distinct free ports: all held open while choosing, so the OS can't hand the
-    same one out twice (separate free_port() calls sometimes did)."""
-    socks = []
-    try:
-        for _ in range(n):
-            s = socket.socket()
-            socks.append(s)
-            s.bind(("localhost", 0))
-        return [s.getsockname()[1] for s in socks]
-    finally:
-        for s in socks:
-            s.close()
+    return [free_port() for _ in range(n)]
 
 
 def config_dict(model: str, heartbeat=0.05, lease=0.3, margin=0.1, ports=None,
