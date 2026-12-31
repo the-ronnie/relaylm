@@ -34,16 +34,15 @@ A replays the request, B restarts the stage from its checkpoint on disk, C promo
 ## Architecture
 
 ```mermaid
-flowchart LR
-    client([Clients]) <-->|"prompts, token streams"| coord["Coordinator<br/>scheduler, leases, epochs"]
-    coord --- wal[("Write-ahead log")]
-    coord -->|"micro-batches"| s0["Stage 0<br/>layers 0-9"]
-    s0 -->|"activations"| s1["Stage 1<br/>layers 10-18"]
-    s1 -->|"activations"| s2["Stage 2<br/>layers 19-27"]
-    s2 -->|"tokens"| coord
-    s0 -.->|"KV checkpoints"| standby["Hot standby<br/>all 28 layers, serves nothing"]
-    s1 -.-> standby
-    s2 -.-> standby
+flowchart TB
+    client(["Clients"]) <-->|"prompts, token streams"| coord["<b>Coordinator</b><br/>scheduler, leases, epochs"]
+    coord <--> wal[("Write-ahead log")]
+    coord <-->|"micro-batches to stage 0, tokens from stage 2"| pipe
+    subgraph pipe["Pipeline"]
+        direction LR
+        s0["<b>Stage 0</b><br/>layers 0-9"] -->|"activations"| s1["<b>Stage 1</b><br/>layers 10-18"] -->|"activations"| s2["<b>Stage 2</b><br/>layers 19-27"]
+    end
+    pipe -.->|"KV checkpoints"| standby["<b>Hot standby</b><br/>all 28 layers, serves nothing"]
 ```
 
 The coordinator, the three stages and the standby are separate processes that talk gRPC; each stage and the standby has its own GPU. Two ideas do most of the work:
